@@ -41,6 +41,7 @@ subroutine HYMAP3_routing_run(n)
   use HYMAP3_evapMod
   use HYMAP3_initMod
   use HYMAP3_routingMod
+  use HYMAP3_ModelE_LISforcingMod, only: HYMAP3_ModelE_map_LIS_forcing !ag
   use HYMAP3_vectorHistoryMod, only: HYMAP3_vector_diagnose
   use LIS_constantsMod
   use LIS_coreMod
@@ -117,6 +118,8 @@ subroutine HYMAP3_routing_run(n)
   real,pointer       :: tmp(:),q2(:),uwind(:),vwind(:),swd(:),lwd(:)
   real,pointer       :: psurf(:)
   integer :: i
+  integer :: me_forc_status !ag
+  character(256) :: me_forc_reason !ag
 
   ! TODO need to redo the code to work with ntiles rather than npatches.
 
@@ -387,7 +390,19 @@ subroutine HYMAP3_routing_run(n)
               end where
            endif
 
-           call HYMAP3_model(n,real(HYMAP3_routing_struc(n)%imis),&
+           !ag Populate real LIS meteorology once per routing alarm;
+           !ag all ModelE thermal physics remains a SINGLE core substep call.
+           if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+              call HYMAP3_ModelE_map_LIS_forcing(n,m, & !ag
+                   HYMAP3_routing_struc(n)%modele_ctx(m)%met, & !ag
+                   me_forc_status,me_forc_reason) !ag
+              if(me_forc_status/=0)then !ag
+                 write(LIS_logunit,*) "[ERR] ModelE LIS forcing: ", & !ag
+                      trim(me_forc_reason) !ag
+                 call LIS_endrun() !ag
+              endif !ag
+           endif !ag
+           call HYMAP3_model(n,m,real(HYMAP3_routing_struc(n)%imis),& !ag
                 LIS_rc%lnc(n),&
                 LIS_rc%lnr(n),&
                 LIS_rc%yr,&
@@ -641,7 +656,19 @@ subroutine HYMAP3_routing_run(n)
            end where
         endif
 
-        call HYMAP3_model(n,real(HYMAP3_routing_struc(n)%imis),&
+        !ag Populate real LIS meteorology once per routing alarm;
+        !ag all ModelE thermal physics remains a SINGLE core substep call.
+        if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+           call HYMAP3_ModelE_map_LIS_forcing(n,1, & !ag
+                HYMAP3_routing_struc(n)%modele_ctx(1)%met, & !ag
+                me_forc_status,me_forc_reason) !ag
+           if(me_forc_status/=0)then !ag
+              write(LIS_logunit,*) "[ERR] ModelE LIS forcing: ", & !ag
+                   trim(me_forc_reason) !ag
+              call LIS_endrun() !ag
+           endif !ag
+        endif !ag
+        call HYMAP3_model(n,1,real(HYMAP3_routing_struc(n)%imis),& !ag
              LIS_rc%lnc(n),&
              LIS_rc%lnr(n),&
              LIS_rc%yr,&

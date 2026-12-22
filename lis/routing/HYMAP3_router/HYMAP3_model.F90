@@ -16,7 +16,7 @@
 !  3 Jun 2020: Augusto Getirana,  Added support for 2-way coupling
 !
 #include "LIS_misc.h"
-subroutine HYMAP3_model(n, mis, nx, ny, yr, mo, da, hr, mn, ss, &
+subroutine HYMAP3_model(n, m, mis, nx, ny, yr, mo, da, hr, mn, ss, & !ag
      nseqall, nz, dt, flowmap, linres, evapflag,  &
      rivout_pre, rivdph_pre,                      &
      fldout_pre, flddph_pre, fldelv1,             &
@@ -52,6 +52,7 @@ subroutine HYMAP3_model(n, mis, nx, ny, yr, mo, da, hr, mn, ss, &
 
   real,    intent(in)    :: dt                    !time step length [s]
   integer, intent(in)    :: n
+  integer, intent(in)    :: m !ag Ensemble member for thermal-state ownership
   integer, intent(in)    :: nx                    !number of grids in horizontal
   integer, intent(in)    :: ny                    !number of grids in vertical
   integer, intent(in)    :: yr                    !current year
@@ -260,7 +261,7 @@ subroutine HYMAP3_model(n, mis, nx, ny, yr, mo, da, hr, mn, ss, &
   do it=1,maxi
      dt1=real(mindt*it-dt)
      time=LIS_routing_calendar_time(yr,mo,da,hr,mn,ss,dt1)
-     call HYMAP3_model_core(n,it,mis,nseqall,nz,time,        &
+     call HYMAP3_model_core(n,m,it,mis,nseqall,nz,time,      & !ag
           mindt,flowmap,linres,evapflag,                     &
           resopflag,floodflag,dwiflag,                       &
           rivout_pre,rivdph_pre,grv,                         &

@@ -114,6 +114,7 @@ realclean:
 
 # Additional prerequisite rules not found by makedep.py.
 # NONE
+HYMAP3_thermal_kernel.o: LKMIX_adapted.o #ag
 
 ifeq ($(LIS_ARCH),linux_ifc)
 include ./Crocus.make

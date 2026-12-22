@@ -24,7 +24,7 @@
 !  8 Apr 2022: Augusto Getirana,  Added support for bifurcation
 !
 #include "LIS_misc.h"
-subroutine HYMAP3_model_core(n, it, mis, nseqall, nz, time, dt,  &
+subroutine HYMAP3_model_core(n, m, it, mis, nseqall, nz, time, dt,  & !ag
      flowmap, linres, evapflag, resopflag, floodflag, dwiflag,   &
      rivout_pre, rivdph_pre, grv,                                &
      fldout_pre, flddph_pre, fldelv1,                            &
@@ -54,6 +54,8 @@ subroutine HYMAP3_model_core(n, it, mis, nseqall, nz, time, dt,  &
   use HYMAP3_resopMod
   use HYMAP3_resopMod_Yassin
   use HYMAP3_routingMod
+  use HYMAP3_thermal_kernel, only: dp,energy_budget !ag
+  use HYMAP3_ModelE_substepMod, only: HYMAP3_ModelE_step !ag
   use HYMAP3_urbanMod
   use LIS_coreMod
   use LIS_logMod
@@ -64,6 +66,7 @@ subroutine HYMAP3_model_core(n, it, mis, nseqall, nz, time, dt,  &
   real*8,  intent(in)  :: time         !current time [year]
   real,    intent(in)  :: dt           !time step length [s]
   integer, intent(in)  :: n
+  integer, intent(in)  :: m !ag Thermal ensemble member
   integer, intent(in)  :: it           !sub time step
   integer, intent(in)  :: nseqall      !length of 1D sequence for river
                                        ! and mouth
@@ -252,6 +255,13 @@ subroutine HYMAP3_model_core(n, it, mis, nseqall, nz, time, dt,  &
   ! Persistent halo resides in HYMAP3_routing_struc(n)%network.
   integer              :: down_slot
   ! MPI numerical parity: Freeze prior-step depths.
+  !ag ModelE ledger: start, post-hypsometry, post-network and runoff.
+  !ag Every array is created only when the thermodynamics option is on.
+  real(dp),allocatable :: me_old(:,:),me_staged(:,:),me_postflow(:,:), &
+       me_final(:,:),me_lateral(:,:),me_area_r(:),me_area_f(:) !ag
+  type(energy_budget) :: me_budget !ag
+  integer :: me_status !ag
+  character(256) :: me_reason !ag
   ! Previously, local depths were read directly during the cell loop.
   ! HYMAP3_calc_rivout_iner updates these arrays in place; if a downstream
   ! cell was visited earlier, those reads used time t instead of t-1.
@@ -265,6 +275,13 @@ subroutine HYMAP3_model_core(n, it, mis, nseqall, nz, time, dt,  &
   fslpmax = HYMAP3_routing_struc(n)%fslpmax
 
   ! ================================================
+  if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+     allocate(me_old(2,nseqall),me_staged(2,nseqall), & !ag
+          me_postflow(2,nseqall),me_final(2,nseqall), & !ag
+          me_lateral(2,nseqall),me_area_r(nseqall),me_area_f(nseqall)) !ag
+     me_old(1,:)=real(rivsto,dp) !ag
+     me_old(2,:)=real(fldsto,dp) !ag
+  endif !ag
   !convert units [kg m-2 sec-1] to [m3 sec-1] and aggregate surface
   !runoff and baseflow
   do ic=1,nseqall
@@ -293,12 +310,11 @@ subroutine HYMAP3_model_core(n, it, mis, nseqall, nz, time, dt,  &
      enddo
   endif
 
-  !calculate evaporation from floodplains
+  !ag(22Dec2026) Never invoke the former floodplain evaporation scheme.
+  !ag Legacy evaporation is disabled even for direct calls to this routine.
   if(evapflag.ne.0)then
-     do ic=1,nseqall
-        call HYMAP3_calc_evap_fld(dt,grarea(ic),fldare(ic),rivare(ic),&
-             fldsto(ic),rivsto(ic),evpdif(ic),evpout(ic))
-     enddo
+     write(LIS_logunit,*) '[ERR] HYMAP3 legacy open-water evaporation disabled.' !ag
+     call LIS_endrun() !ag
   endif
 
   ! ================================================
@@ -315,6 +331,10 @@ subroutine HYMAP3_model_core(n, it, mis, nseqall, nz, time, dt,  &
   enddo
 
 
+  if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+     me_staged(1,:)=real(rivsto,dp) !ag
+     me_staged(2,:)=real(fldsto,dp) !ag
+  endif !ag
   ! Network MPI: Unlike the original version, this path
   ! does not allocate or all-gather global state arrays each substep.
   ! The original implementation below is retained *unchanged* as the
@@ -1019,6 +1039,10 @@ subroutine HYMAP3_model_core(n, it, mis, nseqall, nz, time, dt,  &
           fldinf(ic),rivsto(ic),fldsto(ic))
   enddo
 
+  if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+     me_postflow(1,:)=real(rivsto,dp) !ag
+     me_postflow(2,:)=real(fldsto,dp) !ag
+  endif !ag
   ! ================================================
   !Calculate runoff in the river network for the current time step
   do ic=1,nseqall
@@ -1027,6 +1051,39 @@ subroutine HYMAP3_model_core(n, it, mis, nseqall, nz, time, dt,  &
           fldsto(ic))
   enddo
 
+  !ag Single ModelE timestep call: one invocation per hydraulic substep.
+  !ag All thermal physics are encapsulated inside this module.
+  !ag Not operational until LIS forcing, Noah budgets, MPI ledger and
+  !ag native restart contexts are mapped; setup still fails closed.
+  if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+     me_final(1,:)=real(rivsto,dp) !ag
+     me_final(2,:)=real(fldsto,dp) !ag
+     me_lateral=me_final-me_postflow !ag Record actual lateral changes
+     me_area_r=merge(real(rivare,dp),0._dp,rivsto>0.) !ag
+     me_area_f=merge(max(0._dp,real(fldare-rivare,dp)),0._dp,fldsto>0.) !ag
+     if(.not.allocated(HYMAP3_routing_struc(n)%modele_ctx))then !ag
+        write(LIS_logunit,*) "[ERR] ModelE ensemble context is not allocated" !ag
+        call LIS_endrun() !ag
+     endif !ag
+     if(nseqall/=LIS_rc%glbnroutinggrid(n).or.LIS_npes/=1)then !ag
+        write(LIS_logunit,*) "[ERR] ModelE cross-rank enthalpy exchange not yet wired" !ag
+        call LIS_endrun() !ag
+     endif !ag
+     call HYMAP3_ModelE_step(HYMAP3_routing_struc(n)%modele_ctx(m), & !ag
+          real(dt,dp),me_old,me_staged,me_final,me_lateral, & !ag
+          me_area_r,me_area_f,real(rivdph,dp),real(flddph,dp), & !ag
+          real(rivvel,dp),real(fldvel,dp),real(rivout,dp), & !ag
+          real(fldout,dp),HYMAP3_routing_struc(n)%next_glb, & !ag
+          HYMAP3_routing_struc(n)%outlet_glb, & !ag
+          me_budget,me_status,me_reason) !ag
+     if(me_status/=0)then !ag
+        write(LIS_logunit,*) "[ERR] ModelE step failed: ",trim(me_reason) !ag
+        call LIS_endrun() !ag
+     endif !ag
+     rivsto=real(me_final(1,:)) !ag Apply actual thermodynamic water loss
+     fldsto=real(me_final(2,:)) !ag
+     evpout=real(sum(me_postflow+me_lateral-me_final,dim=1)) !ag
+  endif !ag
   ! ================================================
   ! Calculate surface water storage [mm]
   do ic=1,nseqall

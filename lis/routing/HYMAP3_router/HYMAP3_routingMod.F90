@@ -52,6 +52,7 @@ module HYMAP3_routingMod
   use HYMAP3_vectorNativeMod
   use HYMAP3_vectorInitMapMod
   use HYMAP3_vectorAreaMapMod
+  use HYMAP3_ModelE_substepMod, only: HYMAP3_ModelE_context !ag
 
   implicit none
 
@@ -269,6 +270,8 @@ module HYMAP3_routingMod
      integer              :: flowtype     !flow type flag
      integer              :: linresflag   !linear reservoir (time delay) flag
      integer              :: evapflag     !evaporation from open water flag
+     integer              :: modele_energy_option=0 !ag ModelE thermal option; off unless fully integrated
+     type(HYMAP3_ModelE_context),allocatable :: modele_ctx(:) !ag Per-ensemble thermal state
 
      real,   allocatable  :: ewat(:,:)     !potential evaporation from open
                                            ! waters [km m-2 s-1]
@@ -1012,6 +1015,37 @@ contains
        HYMAP3_routing_struc(n)%evapflag=evapflag
        write(LIS_logunit,*)"[INFO] HYMAP3 evap flag: ", &
             HYMAP3_routing_struc(n)%evapflag
+       !ag(22Dec2026) Legacy standalone evaporation has been retired.
+       !ag ModelE evaporation is a different, conservation-coupled option.
+       if(HYMAP3_routing_struc(n)%evapflag/=0)then !ag
+          write(LIS_logunit,*) '[ERR] Legacy HYMAP3 evaporation is disabled.' !ag
+          write(LIS_logunit,*) '[ERR] Set HYMAP3 routing model evaporation option = 0.' !ag
+          call LIS_endrun() !ag
+       endif !ag
+    enddo !ag
+
+    !ag(22Dec2026) Fail closed until fully mapped ModelE/Noah-MP budget
+    !ag exchange, multi-rank advection, and native history/restart hooks
+    !ag have been integration-tested. Do not silently run synthetic forcing.
+    call ESMF_ConfigFindLabel(LIS_config, & !ag
+         "HYMAP3 ModelE thermodynamics option:",rc=status) !ag
+    do n=1,LIS_rc%nnest !ag
+       HYMAP3_routing_struc(n)%modele_energy_option=0 !ag
+       if(status==0)then !ag
+          call ESMF_ConfigGetAttribute(LIS_config, & !ag
+               HYMAP3_routing_struc(n)%modele_energy_option,rc=status) !ag
+       endif !ag
+       if(HYMAP3_routing_struc(n)%modele_energy_option/=0)then !ag
+          if(.not.allocated(HYMAP3_routing_struc(n)%modele_ctx))then !ag
+             allocate(HYMAP3_routing_struc(n)%modele_ctx(LIS_rc%nensem(n))) !ag
+          endif !ag
+          if(HYMAP3_routing_struc(n)%enable2waycpl/=1)then !ag
+             write(LIS_logunit,*) '[ERR] ModelE thermodynamics requires HYMAP3 two-way Noah-MP coupling.' !ag
+          endif !ag
+          write(LIS_logunit,*) '[ERR] ModelE thermal runtime is not enabled in this source-integration package.' !ag
+          write(LIS_logunit,*) '[ERR] Noah-MP internal flux replacement, MPI and restart coupling remain to be linked.' !ag
+          call LIS_endrun() !ag
+       endif !ag
     enddo
 
     dwiflag=0
