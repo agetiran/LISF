@@ -292,11 +292,13 @@ contains
     !ag have positive post-substep water volume and a stale zero depth.
     !ag Use a conservative mean wet-column depth V/A for thermal mixing ONLY.
     h_mix=h !ag
-    if(h_mix<=0._dp)then !ag
-       h_mix=total/area !ag
-       if(.not.ieee_is_finite(h_mix).or.h_mix<=0._dp)then !ag
-          status=3;return !ag
-       endif !ag
+    if(h_mix<=0._dp)h_mix=total/area !ag
+    !ag The hydraulic stage can be stale during ice formation or wet/dry
+    !ag transitions. A water column cannot be deeper for mixing than its
+    !ag remaining LIQUID volume divided by exposed area.
+    h_mix=min(h_mix,total/area) !ag
+    if(.not.ieee_is_finite(h_mix).or.h_mix<=0._dp)then !ag
+       status=3;return !ag
     endif !ag
     if(.not.thermal_two_layers(h_mix,u))then
        st%volume(1,c,i)=total;st%volume(2,c,i)=0._dp
@@ -312,7 +314,13 @@ contains
     t1=temperature(st,1,c,i);t2=temperature(st,2,c,i)
     z=mixed_depth(h_mix,u,max(0._dp,t1-t2))
     m=RHO*st%volume(:,c,i)/area;e=st%heat(:,c,i)/area
-    call LKMIX(m,e,h_mix,0._dp,0._dp,dt,z) !ag original ModelE mixing adapted for dynamic MINMLD
+    !ag Before entering the original fixed-form ModelE routine, reject
+    !ag nonfinite/negative stratified mass or enthalpy (no silent clipping).
+    if(.not.all(ieee_is_finite(m)).or..not.all(ieee_is_finite(e)).or. & !ag
+         any(m<0._dp).or.sum(m)<=0._dp)then !ag
+       status=7;return !ag
+    endif !ag
+    call LKMIX(m,e,h_mix,0._dp,0._dp,dt,z) !ag bounded ModelE implicit mixing
     st%volume(:,c,i)=m*area/RHO;st%heat(:,c,i)=e*area
     if(.not.all(ieee_is_finite(st%volume(:,c,i))).or. & !ag
          .not.all(ieee_is_finite(st%heat(:,c,i))))then !ag

@@ -40,10 +40,24 @@ C***********************************************************************
      *     BFAC=(MAXRHO-RHO0)/16d0
 
       REAL*8 TLK1, TLK2, HLT, MLT, DTK, E1N, E2N, ATKE, H1, H2,
-     *      DRHO, DML, DHML
+     *      DRHO, DML, DHML, FACDIFF  !ag bounded implicit diffusivity
 
 C**** Only mix if there is a second layer!
       IF (MLAKE(2).gt.0) THEN
+!ag An almost-exhausted layer has no resolvable heat capacity.
+!ag Merge its water and enthalpy instead of dividing by a tiny layer mass.
+!ag The 1d-12 relative limit is far below any physical layer resolution.
+        MLT=MLAKE(1)+MLAKE(2)  !ag
+        IF (MLT.gt.0d0) THEN  !ag
+          IF (MIN(MLAKE(1),MLAKE(2)).le.1d-12*MLT) THEN !ag
+            HLT=ELAKE(1)+ELAKE(2)  !ag
+            MLAKE(1)=MLT  !ag
+            MLAKE(2)=0d0  !ag
+            ELAKE(1)=HLT  !ag
+            ELAKE(2)=0d0  !ag
+            RETURN  !ag
+          END IF  !ag
+        END IF  !ag
         TLK1=ELAKE(1)/(MLAKE(1)*SHW)
         TLK2=ELAKE(2)/(MLAKE(2)*SHW)
         HLT=ELAKE(1)+ELAKE(2)
@@ -67,11 +81,20 @@ C**** mix uniformly and set MLD to minimum
 #endif
         ELSE ! not unstable, implicitly diffuse heat + entrain
 C**** reduce mixing if there is ice cover
-          DTK=2.*KVLAKE*(1.-ROICE)*DTSRC*RHOW**2
-          E1N=(ELAKE(1)+DTK*HLT/(MLT*MLAKE(2)))/
-     *         (1.+DTK/(MLAKE(1)*MLAKE(2)))
-          E2N=(ELAKE(2)+DTK*HLT/(MLT*MLAKE(1)))/
-     *         (1.+DTK/(MLAKE(1)*MLAKE(2)))
+!ag The original ModelE ratio forms huge intermediate terms when a
+!ag layer is thin (DTK*HLT/(MLT*M2)); they can overflow despite a
+!ag bounded final solution. Compute exactly the same implicit diffusion
+!ag as a convex blend toward the mass-weighted mean enthalpy.
+          DTK=2.*KVLAKE*(1.-ROICE)*DTSRC*RHOW**2  !ag
+          IF (DTK.gt.0d0) THEN  !ag
+            FACDIFF=DTK/(MLAKE(1)*MLAKE(2)+DTK)  !ag
+            E1N=(1d0-FACDIFF)*ELAKE(1)+  !ag
+     *           FACDIFF*HLT*(MLAKE(1)/MLT)  !ag
+            E2N=HLT-E1N  !ag Enforce exact paired enthalpy transfer.
+          ELSE  !ag Zero diffusivity leaves each layer unchanged.
+            E1N=ELAKE(1)  !ag
+            E2N=ELAKE(2)  !ag
+          END IF  !ag
           ELAKE(1)=E1N
           ELAKE(2)=E2N
 #ifdef TRACERS_WATER
