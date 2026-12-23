@@ -3,6 +3,7 @@
 !ag It does not perform thermal physics; only HYMAP3_model_core does that.
 module HYMAP3_ModelE_LISforcingMod
   use ESMF
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite !ag
   use HYMAP3_routingMod, only: HYMAP3_routing_struc
   use HYMAP3_catchmentMPIMod, only: HYMAP3_catchment_forward
   use HYMAP3_vectorAreaMapMod, only: HYMAP3_vector_weighted_local_rates
@@ -32,13 +33,32 @@ contains
     character(32),parameter :: required_names(7)=[character(32):: & !ag
          'air temperature','specific humidity','surface pressure', & !ag
          'eastward wind','northward wind','shortwave radiation','longwave radiation'] !ag
-    integer :: i,nreach,nx,ny,ierr !ag
+    integer :: i,nreach,nx,ny,ierr,iconf !ag
+    real(dp) :: optional_bed_threshold !ag
     logical,save :: snow_warned=.false. !ag
+    logical,save :: bed_threshold_logged=.false. !ag
     external :: HYMAP3_grid2vector_dispatch
     status=1
     message='Invalid ModelE ensemble index or routing nest'
     if(n<1.or.n>LIS_rc%nnest)return
     if(m<1.or.m>LIS_rc%nensem(n))return
+    !ag Optional, explicitly validated threshold; 0 disables equilibration.
+    optional_bed_threshold=0.01_dp !ag 10 mm default.
+    call ESMF_ConfigFindLabel(LIS_config, & !ag
+         'HYMAP3 ModelE bed-equilibration depth (m):',rc=iconf) !ag
+    if(iconf==0)then !ag
+       call ESMF_ConfigGetAttribute(LIS_config,optional_bed_threshold,rc=iconf) !ag
+       if(iconf/=0)then !ag
+          message='Cannot read HYMAP3 ModelE bed-equilibration depth (m)' !ag
+          return !ag
+       endif !ag
+       if(.not.ieee_is_finite(optional_bed_threshold).or. & !ag
+            optional_bed_threshold<0._dp.or.optional_bed_threshold>1._dp)then !ag
+          message='ModelE bed-equilibration depth must be 0-1 m' !ag
+          return !ag
+       endif !ag
+       !ag Save optional threshold across the meteorological mapping below.
+    endif !ag
     nx=LIS_rc%lnc(n);ny=LIS_rc%lnr(n)
     nreach=HYMAP3_routing_struc(n)%nseqall
     if(nx<1.or.ny<1.or.nreach<1)return
@@ -156,5 +176,13 @@ contains
        mapped=real(transpose(vec),dp)
     endif
     call HYMAP3_ModelE_met_from_fields(mapped,met,status,message)
+    if(status==0)then !ag
+       met%bed_equil_depth_m=optional_bed_threshold !ag
+       if(.not.bed_threshold_logged)then !ag
+          write(LIS_logunit,*) '[INFO] ModelE bed-equilibration depth (m): ', & !ag
+               met%bed_equil_depth_m !ag
+          bed_threshold_logged=.true. !ag
+       endif !ag
+    endif !ag
   end subroutine HYMAP3_ModelE_map_LIS_forcing
 end module HYMAP3_ModelE_LISforcingMod

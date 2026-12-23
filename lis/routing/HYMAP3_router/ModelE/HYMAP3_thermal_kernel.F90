@@ -24,6 +24,7 @@ module HYMAP3_thermal_kernel
   type,public :: thermal_meteorology
      real(dp),allocatable :: tair_k(:),qair(:),psurf_pa(:),wind_ms(:),swdown(:),lwdown(:)
      real(dp),allocatable :: snowfall_kgm2s(:) !ag Optional actual LIS snowfall forcing.
+     real(dp) :: bed_equil_depth_m=0.01_dp !ag Default 10 mm; optional LIS setting.
   end type
   type,public :: energy_budget
      real(dp)::initial_j=0,final_j=0,runoff_j=0,withdrawn_j=0

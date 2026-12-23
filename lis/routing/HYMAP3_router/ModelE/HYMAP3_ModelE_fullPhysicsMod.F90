@@ -183,12 +183,14 @@ contains !ag
     real(dp)::v,h,iv,sv,rem,ds,vl,vi,vs,hl,hi,hs,t,ts, & !ag
          e,qn,qnon,lat,vapvol,hspec,heatcap,ddry,wind,rhoa, & !ag
          newv,hnew,tsbed,tiny_dt,tboil,trans,excess,vboil, & !ag
-         cb,ci_eff,gbed,qbed !ag
+         cb,ci_eff,gbed,qbed,gamma,tbed_now,hbase,hliquid,hmix,hf !ag
     integer::k,rc !ag
+    logical::thinfilm !ag
     status=1;hend=hstart;evap_sum=0._dp;qatm_sum=0._dp; & !ag
          hvap_sum=0._dp;eavg=0._dp;latent_avg=0._dp !ag
     bed_extra=0._dp;bed_atm=0._dp !ag
     v=vstart;h=hstart;iv=ice0;sv=snow0;rem=dt !ag
+    thinfilm=vstart/a<=1.e-6_dp !ag The bed dominates a submicron water film.
     tiny_dt=dt*1.e-13_dp !ag
     do k=1,10000 !ag
        if(rem<=tiny_dt.or.v<=0._dp)exit !ag
@@ -236,13 +238,26 @@ contains !ag
        ds=rem !ag
        !ag Restrict changes of stored thermal energy and vapor mass.
        heatcap=RHO*v*max(4._dp*CP,0.12_dp*LF) !ag
-       ds=min(ds,0.18_dp*heatcap/max(1.e-40_dp,abs(qn)*a)) !ag
+       if(thinfilm)then !ag
+          !ag The explicit water-only heat-capacity limiter fails at
+          !ag submicron depths (10,000+ fractional steps). Solve the
+          !ag film/bed heat exchange implicitly over bounded microsteps.
+          ds=min(ds,max(0.2_dp,dt/2000._dp)) !ag Bounded vapor/phase resolution.
+       else !ag
+          ds=min(ds,0.18_dp*heatcap/max(1.e-40_dp,abs(qn)*a)) !ag
+       endif !ag
        ddry=huge(1._dp) !ag
        if(e>0._dp)then !ag
           ddry=RHO*v/(e*a) !ag
           ds=min(ds,0.40_dp*ddry) !ag
           !ag Resolve the last microscopic film as a complete event.
           if(ddry<=rem.and.ddry<=1.e-8_dp*dt)ds=ddry !ag
+          !ag Nanometer-scale residual films are exhausted as finite-mass
+          !ag evaporation/sublimation events, rather than losing a constant
+          !ag fraction of mass for thousands of asymptotic microsteps.
+          !ag The remaining surface enthalpy is transferred into the bed.
+          if(v/a<=1.e-8_dp.and. & !ag
+               ddry<=rem)ds=ddry !ag
        endif !ag
        if(ds<=0._dp.or..not.ieee_is_finite(ds))then !ag
           status=3;return !ag
@@ -258,7 +273,29 @@ contains !ag
        endif !ag
        newv=max(0._dp,newv) !ag Event root roundoff only.
        hnew=h+qn*a*ds-vapvol*hspec !ag
-       if(vi+vs>0._dp)then !ag
+       if(thinfilm.and.newv>0._dp)then !ag
+          !ag Fully implicit two-capacity water/ice--bed conduction.
+          !ag Frozen, mixed-phase, and liquid branches invert the exactly
+          !ag monotone total-enthalpy relation; no temperature clipping.
+          cb=a*DZBED*CVBED;gbed=KBED*a/DZBED !ag
+          gamma=ds*gbed/(1._dp+ds*gbed/cb) !ag
+          tbed_now=bed_temp+bed_extra/cb;hbase=hnew !ag
+          hliquid=(hbase+gamma*tbed_now)/(1._dp+gamma/(RHO*CP*newv)) !ag
+          if(hliquid>=0._dp)then !ag
+             hnew=hliquid !ag
+          else !ag
+             hmix=hbase+gamma*tbed_now !ag
+             if(hmix>=-RHO*LF*newv)then !ag
+                hnew=hmix !ag
+             else !ag
+                hf=(hbase+gamma*(tbed_now-LF/CI))/ & !ag
+                     (1._dp+gamma/(RHO*CI*newv)) !ag
+                hnew=hf !ag
+             endif !ag
+          endif !ag
+          qbed=hnew-hbase !ag
+          bed_extra=bed_extra-qbed !ag
+       else if(vi+vs>0._dp.and..not.thinfilm)then !ag
           cb=a*DZBED*CVBED;ci_eff=RHO*CI*v !ag
           gbed=KBED*a/DZBED !ag
           qbed=ds*gbed*(bed_temp+bed_extra/cb-t)/ & !ag
@@ -296,7 +333,151 @@ contains !ag
     status=0 !ag
   end subroutine adaptive_phase_vapor !ag
 
-  !ag Universally implicit single/upper-layer energy and vapor exchange.
+  !ag Near-dry water equilibrates with a FINITE heat-capacity riverbed.
+  !ag The combined water+ice+snow+bed enthalpy is conserved exactly apart
+  !ag from explicitly budgeted radiation/turbulence, vapor, snow and deep heat.
+  !ag No artificial assignment T_water=T_air, temperature clamp, or added mass.
+  subroutine bed_equilibrium_neardry(st,m,i,c,sa,dt,snow_add,hsnow, & !ag
+       delta_liquid,q_atm,h_vapor,q_deep,status,why) !ag
+    type(thermal_state),intent(inout)::st !ag
+    type(thermal_meteorology),intent(in)::m !ag
+    integer,intent(in)::i,c !ag
+    real(dp),intent(in)::sa,dt,snow_add,hsnow !ag
+    real(dp),intent(out)::delta_liquid,q_atm,h_vapor,q_deep !ag
+    integer,intent(out)::status !ag
+    character(*),intent(out)::why !ag
+    real(dp)::vwater,vtotal,iceold,snowold,old_h,bed_h,cb,tbed,cb_eff, & !ag
+         e,qnet,qnon,latent,hspec,vvap,wettime,frac,tots, & !ag
+         newmass,newice,newsnow,newliquid,newt,hnew, & !ag
+         hliq,hice,hsnownew,vfrozen,rate,bdry !ag
+    integer::rc !ag
+    status=1;why='ModelE near-dry bed equilibrium invalid' !ag
+    delta_liquid=0._dp;q_atm=0._dp;h_vapor=0._dp;q_deep=0._dp !ag
+    vwater=sum(st%volume(:,c,i)) !ag
+    iceold=st%ice_volume(c,i);snowold=st%snow_volume(c,i) !ag
+    vtotal=vwater+iceold+snowold+snow_add !ag
+    cb=st%bed_capacity(c,i);bed_h=st%bed_heat(c,i) !ag
+    if(sa<=0._dp.or.dt<=0._dp.or.cb<=0._dp.or.vtotal<=0._dp)return !ag
+    if(.not.ieee_is_finite(cb).or..not.ieee_is_finite(bed_h))return !ag
+    tbed=bed_h/cb !ag
+    if(tbed<=-90._dp.or.tbed>=95._dp)then !ag
+       why='ModelE near-dry riverbed temperature outside physical flux range' !ag
+       return !ag
+    endif !ag
+    call surface_flux(m,i,tbed,tbed<=0._dp.or.iceold+snowold>0._dp, & !ag
+         snowold+snow_add>0._dp,e,qnet,qnon,latent,rc) !ag
+    if(rc/=0)then !ag
+       why='ModelE cannot evaluate near-dry bed surface flux' !ag
+       return !ag
+    endif !ag
+    wettime=dt !ag
+    rate=e*sa/RHO !ag Positive water-equivalent vapor loss rate [m3/s].
+    if(rate>0._dp.and.rate*dt>vtotal)wettime=vtotal/rate !ag Exact dryout time.
+    vvap=rate*wettime !ag Signed, includes condensation.
+    newmass=max(0._dp,vtotal-vvap) !ag Exact zero only after finite depletion.
+    if(tbed<=0._dp.or.iceold+snowold>0._dp)then !ag
+       hspec=RHO*(-LF+CI*tbed) !ag Sublimating ice enthalpy relative to 0 C liquid.
+    else !ag
+       hspec=RHO*CP*tbed !ag Liquid-water vapor enthalpy.
+    endif !ag
+    h_vapor=vvap*hspec !ag Signed sensible/phase energy carried with vapor.
+    q_atm=sa*wettime*qnet !ag Includes latent exchange for wet time.
+    if(wettime<dt)then !ag
+       !ag After true dryout the exposed bed receives nonlatent flux only.
+       !ag Dry bed solar absorptivity is provisionally 0.80.
+       q_atm=q_atm+sa*(dt-wettime)*(qnon-0.12_dp*m%swdown(i)) !ag
+    endif !ag
+    old_h=sum(st%heat(:,c,i))+st%ice_heat(c,i)+st%snow_heat(c,i) !ag
+    !ag Implicitly include the deeper sediment boundary in the COMMON
+    !ag equilibrium temperature: Tw==Tbed remains true after this step.
+    bdry=dt*sa*KBOT !ag Conductive boundary coefficient [J/K].
+    cb_eff=cb+bdry !ag
+    tots=old_h+bed_h+hsnow+q_atm-h_vapor+bdry*DEEP_T_C !ag
+    if(newmass<=0._dp)then !ag
+       newt=tots/cb_eff;newliquid=0._dp;newice=0._dp;newsnow=0._dp !ag
+    else if(tots>=0._dp)then !ag
+       newt=tots/(cb_eff+RHO*CP*newmass) !ag Liquid branch.
+       newliquid=newmass;newice=0._dp;newsnow=0._dp !ag
+    else if(tots<=-RHO*LF*newmass)then !ag
+       newt=(tots+RHO*LF*newmass)/(cb_eff+RHO*CI*newmass) !ag Frozen branch.
+       newliquid=0._dp;newsnow=min(newmass,snowold+snow_add) !ag
+       newice=newmass-newsnow !ag
+    else !ag
+       newt=0._dp;vfrozen=-tots/(RHO*LF) !ag Melting plateau.
+       newliquid=newmass-vfrozen !ag
+       newsnow=min(vfrozen,snowold+snow_add) !ag
+       newice=vfrozen-newsnow !ag
+    endif !ag
+    hliq=RHO*CP*newliquid*max(0._dp,newt) !ag
+    hice=RHO*newice*(-LF+CI*min(0._dp,newt)) !ag
+    hsnownew=RHO*newsnow*(-LF+CI*min(0._dp,newt)) !ag
+    !ag Use the residual for the bed to avoid catastrophic cancellation
+    !ag on a microscopic water film over an extensive bed heat reservoir.
+    hnew=cb*newt !ag Equal bed and water temperature after deep conduction.
+    if(.not.ieee_is_finite(hnew).or..not.ieee_is_finite(newt))return !ag
+    st%volume(1,c,i)=newliquid !ag Single layer for at most 10 mm depth.
+    st%volume(2,c,i)=0._dp !ag
+    st%heat(1,c,i)=hliq;st%heat(2,c,i)=0._dp !ag
+    st%ice_volume(c,i)=newice;st%snow_volume(c,i)=newsnow !ag
+    st%ice_heat(c,i)=hice;st%snow_heat(c,i)=hsnownew !ag
+    st%bed_heat(c,i)=hnew !ag
+    delta_liquid=newliquid-vwater !ag Reflect liquid freeze/melt/vapor in HyMAP.
+    st%evap_flux(c,i)=RHO*vvap/(sa*dt) !ag Signed kg/m2/s.
+    st%latent_flux(c,i)=latent*wettime/dt !ag W/m2, time averaged.
+    st%mixed_depth(c,i)=0._dp !ag No deep liquid layer.
+    q_deep=bdry*(DEEP_T_C-newt) !ag Implicit sediment boundary heat.
+    status=0;why='ok' !ag
+  end subroutine bed_equilibrium_neardry !ag
+
+  !ag(23Dec2026) Explicit second-order predictor/corrector on ice-free liquid.
+  !ag Keep volume and enthalpy prognostic; phase transitions, excessive
+  !ag mass changes and strong thermal forcing fall back to implicit physics.
+  subroutine HYMAP3_ModelE_liquid_heun(m,i,v0,h0,a,dt,hm,evap,flux_j, & !ag
+       consumed_h,eavg,latent_avg,ok) !ag
+    type(thermal_meteorology),intent(in)::m !ag
+    integer,intent(in)::i !ag
+    real(dp),intent(in)::v0,h0,a,dt !ag
+    real(dp),intent(out)::hm,evap,flux_j,consumed_h,eavg,latent_avg !ag
+    logical,intent(out)::ok !ag
+    real(dp)::t0,t1,t2,v1,v2,h1,e0,e1,q0,q1,qn,lat0,lat1,dv0,dv1, & !ag
+         hv0,hv1 !ag
+    integer::rc !ag
+    ok=.false.;hm=h0;evap=0._dp;flux_j=0._dp !ag
+    consumed_h=0._dp;eavg=0._dp;latent_avg=0._dp !ag
+    if(v0<=0._dp.or.a<=0._dp.or.dt<=0._dp)return !ag
+    t0=h0/(RHO*CP*v0) !ag
+    if(.not.ieee_is_finite(t0))return !ag
+    if(t0<=0.5_dp.or.t0>=50._dp)return !ag
+    call surface_flux(m,i,t0,.false.,.false.,e0,q0,qn,lat0,rc) !ag
+    if(rc/=0)return !ag
+    dv0=e0*a*dt/RHO !ag
+    if(abs(dv0)>0.1_dp*v0)return !ag
+    v1=v0-dv0 !ag
+    if(v1<=0._dp)return !ag
+    hv0=dv0*RHO*CP*t0 !ag
+    h1=h0+a*dt*q0-hv0 !ag
+    t1=h1/(RHO*CP*v1) !ag
+    if(.not.ieee_is_finite(t1))return !ag
+    if(t1<=0.5_dp.or.t1>=50._dp.or.abs(t1-t0)>3._dp)return !ag
+    call surface_flux(m,i,t1,.false.,.false.,e1,q1,qn,lat1,rc) !ag
+    if(rc/=0)return !ag
+    dv1=e1*a*dt/RHO !ag
+    evap=0.5_dp*(dv0+dv1) !ag
+    if(abs(evap)>0.1_dp*v0.or.v0-evap<=0._dp)return !ag
+    hv1=dv1*RHO*CP*t1 !ag
+    consumed_h=0.5_dp*(hv0+hv1) !ag
+    flux_j=0.5_dp*a*dt*(q0+q1) !ag
+    hm=h0+flux_j-consumed_h !ag
+    v2=v0-evap !ag
+    t2=hm/(RHO*CP*v2) !ag
+    if(.not.ieee_is_finite(t2))return !ag
+    if(t2<=0.25_dp.or.t2>=50._dp.or.abs(t2-t0)>3._dp)return !ag
+    eavg=0.5_dp*(e0+e1) !ag
+    latent_avg=0.5_dp*(lat0+lat1) !ag
+    ok=.true. !ag
+  end subroutine HYMAP3_ModelE_liquid_heun !ag
+
+  !ag Hybrid liquid explicit / ice/snow/phase implicit surface exchange.
   !ag Ice/snow/bed state is persistent; water and ice are never clipped to
   !ag a diagnostic temperature interval. The only upper bound is boiling,
   !ag which presently requires a separate vapor phase (fatal if reached).
@@ -309,13 +490,14 @@ contains !ag
     integer,intent(out)::status !ag
     character(*),intent(out)::why !ag
     integer::n,i,c,j,rc,it !ag
-    logical::used_adaptive !ag
+    logical::used_adaptive,explicit_ok !ag
     real(dp)::v0,iv,sv,h0,hsnow,v_snow_add,tair,sa,lo,hi,rlo,rhi,rmid, & !ag
          hm,evap,flux_j,e,latent,ts,t,water_v,ice_v,snow_v,water_h,ice_h,snow_h, & !ag
          bcap,btemp,bed_conduct,bed_j,deep_j,den,caplower, & !ag
          consumed_h,initial_total,post_total,net_budget, & !ag
          tmp_evap,tmp_flux,tmp_e,tmp_lat,tmp_ts,tmp_t,limit, & !ag
-         bed_extra,bed_atm !ag
+         bed_extra,bed_atm,near_dry_dv,near_dry_atm,near_dry_vap,near_dry_deep, & !ag
+         near_dry_liquid,dry_e,dry_qnet,dry_qnon,dry_lat !ag
     status=1;why='invalid full ModelE physics state' !ag
     dwater=0._dp;atm_j=0._dp;mass_enthalpy_j=0._dp; & !ag
          snow_source_j=0._dp;deep_boundary_j=0._dp;bed_initial_j=0._dp !ag
@@ -326,6 +508,8 @@ contains !ag
     n=size(st%volume,3) !ag
     if(any(shape(area)/=[2,n]).or.any(shape(dwater)/=[2,n]))return !ag
     if(.not.all(ieee_is_finite(area)).or.any(area<0._dp).or.dt<=0._dp)return !ag
+    !ag Flux diagnostics are per-step: never report stale evaporation after dryout.
+    st%evap_flux=0._dp;st%latent_flux=0._dp !ag
     initial_total=sum(st%heat)+sum(st%ice_heat)+sum(st%snow_heat)+sum(st%bed_heat) !ag
     do i=1,n !ag
        do c=1,2 !ag
@@ -335,7 +519,26 @@ contains !ag
           if(sa<=0._dp.and.iv+sv>0._dp)sa=st%last_wet_area(c,i) !ag
           if(sa<=0._dp)cycle !ag No exposed water or persisted ice cover.
           v0=st%volume(1,c,i) !ag Upper liquid mass receives atmospheric flux.
-          if(v0+iv+sv<=0._dp)cycle !ag No snow on dry land/water-free channel.
+          if(v0+iv+sv<=0._dp)then !ag Dry channel: previously initialized bed persists.
+             if(st%bed_capacity(c,i)>0._dp)then !ag
+                btemp=st%bed_heat(c,i)/st%bed_capacity(c,i) !ag
+                !ag No water remains: radiative/sensible flux only, no vapor loss.
+                call surface_flux(m,i,btemp,.false.,.false., & !ag
+                     dry_e,dry_qnet,dry_qnon,dry_lat,rc) !ag
+                if(rc/=0)then !ag
+                   why='ModelE dry bed atmospheric heat flux invalid' !ag
+                   return !ag
+                endif !ag
+                bed_j=dt*sa*(dry_qnon-0.12_dp*m%swdown(i)) !ag Bare bed albedo 0.20.
+                st%bed_heat(c,i)=st%bed_heat(c,i)+bed_j !ag
+                atm_j=atm_j+bed_j !ag
+                btemp=st%bed_heat(c,i)/st%bed_capacity(c,i) !ag
+                deep_j=dt*sa*KBOT*(DEEP_T_C-btemp) !ag
+                st%bed_heat(c,i)=st%bed_heat(c,i)+deep_j !ag
+                deep_boundary_j=deep_boundary_j+deep_j !ag
+             endif !ag
+             cycle !ag
+          endif !ag
           if(st%bed_capacity(c,i)<=0._dp)then !ag Initialize substrate from water temperature.
              st%bed_capacity(c,i)=sa*DZBED*CVBED !ag
              if(v0>0._dp)then !ag
@@ -352,10 +555,33 @@ contains !ag
           if(allocated(m%snowfall_kgm2s)) & !ag
                v_snow_add=m%snowfall_kgm2s(i)*sa*dt/RHO !ag
           hsnow=RHO*v_snow_add*(-LF+CI*min(0._dp,tair)) !ag
+          !ag Physically defined near-dry thermal regime: equilibrate with
+          !ag the FINITE bed heat reservoir, rather than a submicron water film.
+          !ag Use total mobile/stationary water-equivalent over exposed area.
+          near_dry_liquid=sum(st%volume(:,c,i)) !ag
+          if(m%bed_equil_depth_m>0._dp.and. & !ag
+               (near_dry_liquid+iv+sv+v_snow_add)/sa<= & !ag
+               m%bed_equil_depth_m)then !ag
+             call bed_equilibrium_neardry(st,m,i,c,sa,dt,v_snow_add,hsnow, & !ag
+                  near_dry_dv,near_dry_atm,near_dry_vap,near_dry_deep,rc,why) !ag
+             if(rc/=0)return !ag
+             dwater(c,i)=near_dry_dv !ag
+             atm_j=atm_j+near_dry_atm !ag
+             mass_enthalpy_j=mass_enthalpy_j+near_dry_vap !ag
+             deep_boundary_j=deep_boundary_j+near_dry_deep !ag
+             snow_source_j=snow_source_j+hsnow !ag
+             cycle !ag Atmospheric energy now carried by bed and equilibrated film.
+          endif !ag
           sv=sv+v_snow_add !ag
           h0=st%heat(1,c,i)+st%ice_heat(c,i)+st%snow_heat(c,i)+hsnow !ag
           snow_source_j=snow_source_j+hsnow !ag
           v0=v0+iv+sv !ag Total near-surface mass including snowfall.
+          explicit_ok=.false. !ag(23Dec2026)
+          if(iv+sv+v_snow_add<=0._dp)then !ag
+             call HYMAP3_ModelE_liquid_heun(m,i,v0,h0,sa,dt,hm,evap, & !ag
+                  flux_j,consumed_h,e,latent,explicit_ok) !ag
+          endif !ag
+          if(.not.explicit_ok)then !ag
           !ag Numerically bounded bisection in ENTHALPY, not temperature.
           !ag Freezing plateau is continuous and needs no artificial clipping.
           lo=-RHO*(LF+CI*95._dp)*v0 !ag
@@ -403,9 +629,11 @@ contains !ag
           if(rc/=0)then !ag
              why='ModelE final nonlinear enthalpy flux failed';return !ag
           endif !ag
+          endif !ag(23Dec2026) End nonlinear solver, skipped on explicit success.
           used_adaptive=.false.;bed_extra=0._dp;bed_atm=0._dp !ag
-          if(evap>=v0.or.abs(rmid)>1.e-7_dp* & !ag
-               max(1._dp,abs(h0),abs(hm),abs(flux_j)))then !ag
+          if(.not.explicit_ok)then !ag
+             if(evap>=v0.or.abs(rmid)>1.e-7_dp* & !ag
+                  max(1._dp,abs(h0),abs(hm),abs(flux_j)))then !ag
              used_adaptive=.true. !ag
              call adaptive_phase_vapor(m,i,v0,h0,iv,sv,sa,dt, & !ag
                   st%bed_heat(c,i)/st%bed_capacity(c,i), & !ag
@@ -422,20 +650,36 @@ contains !ag
                 return !ag
              endif !ag
           endif !ag
+          endif !ag End implicit adaptive fallback condition.
           call HYMAP3_ModelE_phase_partition(hm,v0-evap,iv,sv, & !ag
                water_v,ice_v,snow_v,water_h,ice_h,snow_h,t) !ag
-          dwater(c,i)=water_v-st%volume(1,c,i) !ag Includes melting/freezing and vapor.
-          st%volume(1,c,i)=water_v !ag
-          st%heat(1,c,i)=water_h !ag
-          st%ice_volume(c,i)=ice_v;st%snow_volume(c,i)=snow_v !ag
-          st%ice_heat(c,i)=ice_h;st%snow_heat(c,i)=snow_h !ag
-          atm_j=atm_j+flux_j !ag
-          if(.not.used_adaptive)then !ag
+          if(.not.used_adaptive.and..not.explicit_ok)then !ag
              if(ice_v+snow_v>0._dp)then !ag
                 consumed_h=evap*RHO*(-LF+CI*ts) !ag
              else !ag
                 consumed_h=evap*RHO*CP*ts !ag
              endif !ag
+          endif !ag
+          !ag The nonlinear surface root iterates mass and enthalpy; for
+          !ag extreme near-dry condensation their final mass estimates may
+          !ag differ. A conservation failure invokes the resolved event path
+          !ag before committing any state or accepting a closure violation.
+          if(.not.used_adaptive.and.abs(water_h+ice_h+snow_h-h0-flux_j+bed_atm+ & !ag
+               consumed_h+bed_extra)> & !ag
+               1.e-7_dp*max(1._dp,abs(h0),abs(flux_j),abs(consumed_h)))then !ag
+             used_adaptive=.true. !ag
+             call adaptive_phase_vapor(m,i,v0,h0,iv,sv,sa,dt, & !ag
+                  st%bed_heat(c,i)/st%bed_capacity(c,i), & !ag
+                  hm,evap,flux_j,consumed_h,e,latent, & !ag
+                  bed_extra,bed_atm,rc) !ag
+             if(rc/=0)then !ag
+                write(why,'(a,i0,a,i0,a,i0,3(a,es12.4))') & !ag
+                     'ModelE conservative microsteps failed cell=',i,' comp=',c,' rc=',rc, & !ag
+                     ' V=',v0,' H=',h0,' area=',sa !ag
+                return !ag
+             endif !ag
+             call HYMAP3_ModelE_phase_partition(hm,v0-evap,iv,sv, & !ag
+                  water_v,ice_v,snow_v,water_h,ice_h,snow_h,t) !ag
           endif !ag
           if(abs(water_h+ice_h+snow_h-h0-flux_j+bed_atm+ & !ag
                consumed_h+bed_extra)> & !ag
@@ -447,6 +691,12 @@ contains !ag
                   ' Mfinal=',v0-evap,' Etrial=',hm !ag
              return !ag
           endif !ag
+          dwater(c,i)=water_v-st%volume(1,c,i) !ag Includes melting/freezing and vapor.
+          st%volume(1,c,i)=water_v !ag
+          st%heat(1,c,i)=water_h !ag
+          st%ice_volume(c,i)=ice_v;st%snow_volume(c,i)=snow_v !ag
+          st%ice_heat(c,i)=ice_h;st%snow_heat(c,i)=snow_h !ag
+          atm_j=atm_j+flux_j !ag
           mass_enthalpy_j=mass_enthalpy_j+consumed_h !ag
           st%bed_heat(c,i)=st%bed_heat(c,i)+bed_extra+bed_atm !ag
           st%evap_flux(c,i)=e !ag Signed vapor mass flux kg/m2/s.

@@ -23,6 +23,7 @@ module HYMAP3_vectorHistoryMod
   implicit none
   private
   public :: HYMAP3_vector_diagnose,HYMAP3_vector_write_history
+  public :: HYMAP3_vector_override_average !ag(23Dec2026)
   ! LIS history's arrays are sized by rectangular land tiles.
   ! Store native river history in separate arrays sized by local 1D
   ! elements. Metadata, selected names and output timing remain LIS-owned.
@@ -146,6 +147,22 @@ contains
       f%diagFlag=1
     end associate
   end subroutine HYMAP3_vector_diagnose
+
+  !ag(v105) ModelE LIS history diagnostics
+  !ag Native reach-domain `_tavg` is time-weighted by hydraulic substep.
+  subroutine HYMAP3_vector_override_average(n,t,index,weighted_avg) !ag
+    integer,intent(in)::n,t,index !ag
+    real,intent(in)::weighted_avg !ag
+    integer::mode !ag
+    if(index==-9999)return !ag
+    mode=LIS_histData(n)%ptr_into_routing_list(index)%dataEntryPtr%timeAvgOpt !ag
+    if(mode/=1.and.mode/=2)return !ag
+    if(.not.allocated(native_hist))return !ag
+    if(.not.allocated(native_hist(n)%fields))return !ag
+    if(.not.allocated(native_hist(n)%fields(index)%modelOutput))return !ag
+    native_hist(n)%fields(index)%modelOutput(1,t,1)=weighted_avg !ag
+    native_hist(n)%fields(index)%count(t,1)=1 !ag
+  end subroutine HYMAP3_vector_override_average !ag
 
   subroutine HYMAP3_vector_write_history(n,filename)
     integer, intent(in) :: n

@@ -23,6 +23,7 @@ module HYMAP3_ModelE_substepMod
      logical :: restart_loaded=.false. !ag Set only by validated native restart reader.
      real(dp) :: configured_initial_temp_c=-999._dp !ag User-specified cold start.
      real(dp) :: configured_lateral_temp_c=-999._dp !ag User-specified inflow.
+     real(dp),allocatable :: history_sum(:,:),history_duration(:,:) !ag(23Dec2026)
      integer :: steps=0
   end type
 contains
@@ -45,7 +46,7 @@ contains
          waterloss(:,:),implicit_evap(:,:),eflux(:,:),latent(:,:),exchange(:),edge_volume(:), & !ag
          boundary_t(:),stage_roundoff(:,:) !ag
     integer,allocatable::donor(:),receiver(:),comp(:)
-    integer::i,n,ne,rc,c
+    integer::i,n,ne,rc,c,k,kind
     real(dp)::tol,vold,vnew,fac,phase_initial,phase_final, & !ag
          atmosphere_energy,evaporation_enthalpy,snowfall_enthalpy, & !ag
          deep_heat,bed_initial_energy,expected_energy,initial_total !ag
@@ -205,6 +206,38 @@ contains
     endif !ag
     !ag Commit only after successful mass and heat closure; no partial update.
     ctx%water=candidate
+    !ag(23Dec2026) Accumulate dt-weighted ModelE history from the committed
+    !ag thermal state. A dry water-temperature sample is omitted, while
+    !ag mass and energy fluxes include zero-flux dry substeps.
+    if(.not.allocated(ctx%history_sum))then !ag
+       allocate(ctx%history_sum(16,n),ctx%history_duration(16,n)) !ag
+       ctx%history_sum=0._dp;ctx%history_duration=0._dp !ag
+    endif !ag
+    do i=1,n !ag
+       do k=1,16 !ag
+          c=1+mod(k+1,2);kind=(k+1)/2 !ag
+          select case(kind) !ag
+          case(1) !ag
+             vnew=sum(candidate%volume(:,c,i)) !ag
+             if(vnew<=0._dp)cycle !ag
+             vold=sum(candidate%heat(:,c,i))/(RHO*CP*vnew) !ag
+          case(2,3) !ag
+             if(candidate%volume(kind-1,c,i)<=0._dp)cycle !ag
+             vold=candidate%heat(kind-1,c,i)/ & !ag
+                  (RHO*CP*candidate%volume(kind-1,c,i)) !ag
+          case(4) !ag
+             if(candidate%bed_capacity(c,i)<=0._dp)cycle !ag
+             vold=candidate%bed_heat(c,i)/candidate%bed_capacity(c,i) !ag
+          case(5);vold=candidate%ice_volume(c,i) !ag
+          case(6);vold=candidate%snow_volume(c,i) !ag
+          case(7);vold=candidate%evap_flux(c,i) !ag
+          case(8);vold=candidate%latent_flux(c,i) !ag
+          end select !ag
+          if(.not.ieee_is_finite(vold))cycle !ag
+          ctx%history_sum(k,i)=ctx%history_sum(k,i)+vold*dt !ag
+          ctx%history_duration(k,i)=ctx%history_duration(k,i)+dt !ag
+       enddo !ag
+    enddo !ag
     ctx%steps=ctx%steps+1
     final_water=afterevap
     status=0;why='ok'
