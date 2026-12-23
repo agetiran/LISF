@@ -168,6 +168,9 @@ subroutine HYMAP3_model(n, m, mis, nx, ny, yr, mo, da, hr, mn, ss, & !ag
   real                   :: dta_local
   integer                :: maxi
   real                   :: mindt
+  !ag Accumulate substep evaporated volumes and wet-area seconds.
+  !ag The existing FLDEVAP output variable is kg m-2 s-1, not m3.
+  real,allocatable :: me_evap_m3(:),me_wet_m2s(:) !ag
   real*8                 :: dt1
   integer                :: status
 
@@ -257,6 +260,10 @@ subroutine HYMAP3_model(n, m, mis, nx, ny, yr, mo, da, hr, mn, ss, & !ag
   fldout=0.
   fldvel=0.
   evpout=0.
+  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+     allocate(me_evap_m3(nseqall),me_wet_m2s(nseqall)) !ag
+     me_evap_m3=0.;me_wet_m2s=0. !ag
+  endif !ag
 
   do it=1,maxi
      dt1=real(mindt*it-dt)
@@ -288,8 +295,22 @@ subroutine HYMAP3_model(n, m, mis, nx, ny, yr, mo, da, hr, mn, ss, & !ag
         rivvel(ic)=rivvel(ic)+rivvel0(ic)/real(maxi)
         fldout(ic)=fldout(ic)+fldout0(ic)/real(maxi)
         fldvel(ic)=fldvel(ic)+fldvel0(ic)/real(maxi)
-        evpout(ic)=evpout(ic)+evpout0(ic)/real(maxi)
+        if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+           !ag ModelE returns physical evaporation volume [m3/substep].
+           me_evap_m3(ic)=me_evap_m3(ic)+evpout0(ic) !ag
+           me_wet_m2s(ic)=me_wet_m2s(ic)+ & !ag
+                max(0.,rivare(ic),fldare(ic))*mindt !ag
+        else !ag Preserve legacy temporal averaging unchanged.
+           evpout(ic)=evpout(ic)+evpout0(ic)/real(maxi)
+        endif !ag
      enddo
   enddo
+  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+     where(me_wet_m2s>0.) !ag
+        evpout=1000.*me_evap_m3/max(1.e-30,me_wet_m2s) !ag
+     elsewhere !ag
+        evpout=0. !ag
+     end where !ag
+  endif !ag
 
 end subroutine HYMAP3_model

@@ -34,6 +34,7 @@ subroutine HYMAP3_routing_writerst(n)
   use ESMF
   use HYMAP3_routingMod
   use HYMAP3_vectorRestartMod, only: HYMAP3_vector_annotate_restart
+  use HYMAP3_ModelE_nativeRestartMod, only: HYMAP3_ModelE_write_native !ag
   use LIS_constantsMod, only: LIS_CONST_PATH_LEN
   use LIS_coreMod
   use LIS_fileIOMod
@@ -89,6 +90,8 @@ subroutine HYMAP3_routing_writerst(n)
      if (LIS_masterproc) then
         ! Add permanent vector IDs/geometry to native restarts.
         call HYMAP3_vector_annotate_restart(n,ftn)
+        if(HYMAP3_routing_struc(n)%modele_energy_option==2) & !ag
+             call HYMAP3_ModelE_write_native(n,ftn) !ag
 #if (defined USE_NETCDF3 || defined USE_NETCDF4)
         status = nf90_close(ftn)
         call LIS_verify(status, &

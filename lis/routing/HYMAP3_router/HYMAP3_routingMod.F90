@@ -270,7 +270,8 @@ module HYMAP3_routingMod
      integer              :: flowtype     !flow type flag
      integer              :: linresflag   !linear reservoir (time delay) flag
      integer              :: evapflag     !evaporation from open water flag
-     integer              :: modele_energy_option=0 !ag ModelE thermal option; off unless fully integrated
+     integer              :: modele_energy_option=0 !ag 0 legacy, 1 reserved, 2 one-way warm-water pilot
+     integer              :: modele_init_option=1 !ag 0 cold thermal start, 1 read thermal fields if hydraulics restart
      type(HYMAP3_ModelE_context),allocatable :: modele_ctx(:) !ag Per-ensemble thermal state
 
      real,   allocatable  :: ewat(:,:)     !potential evaporation from open
@@ -519,6 +520,9 @@ contains
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 
     implicit none
+    real :: modele_init_temp,modele_lateral_temp !ag Explicit user-supplied °C values.
+    integer :: modele_init_choice=1 !ag Thermal restart follows HyMAP unless explicitly overridden.
+
 
     integer              :: n
     integer              :: ftn
@@ -1024,9 +1028,10 @@ contains
        endif !ag
     enddo !ag
 
-    !ag(22Dec2026) Fail closed until fully mapped ModelE/Noah-MP budget
-    !ag exchange, multi-rank advection, and native history/restart hooks
-    !ag have been integration-tested. Do not silently run synthetic forcing.
+    !ag(22Dec2026) Full two-way ModelE/Noah-MP (option 1) remains fail-closed.
+    !ag Option 2 is a physically limited ONE-WAY routing-only thermal pilot:
+    !ag explicit prescribed water temperatures, warm liquid, one rank/ensemble,
+    !ag native restart. It does NOT replace Noah-MP land energy/ET physics.
     call ESMF_ConfigFindLabel(LIS_config, & !ag
          "HYMAP3 ModelE thermodynamics option:",rc=status) !ag
     do n=1,LIS_rc%nnest !ag
@@ -1034,19 +1039,79 @@ contains
        if(status==0)then !ag
           call ESMF_ConfigGetAttribute(LIS_config, & !ag
                HYMAP3_routing_struc(n)%modele_energy_option,rc=status) !ag
+          call LIS_verify(status,"Invalid ModelE thermodynamics option") !ag
        endif !ag
-       if(HYMAP3_routing_struc(n)%modele_energy_option/=0)then !ag
-          if(.not.allocated(HYMAP3_routing_struc(n)%modele_ctx))then !ag
-             allocate(HYMAP3_routing_struc(n)%modele_ctx(LIS_rc%nensem(n))) !ag
+       select case(HYMAP3_routing_struc(n)%modele_energy_option) !ag
+       case(0) !ag Legacy unchanged.
+       case(1) !ag
+          write(LIS_logunit,*) '[ERR] Full ModelE/Noah-MP two-way energy coupling is unfinished.' !ag
+          call LIS_endrun() !ag
+       case(2) !ag
+          if(HYMAP3_routing_struc(n)%enable2waycpl/=0.or.LIS_npes/=1.or. & !ag
+               LIS_rc%nensem(n)/=1.or.HYMAP3_routing_struc(n)%useens/=0)then !ag
+             write(LIS_logunit,*) '[ERR] ModelE pilot requires one-way, one MPI rank and one ensemble.' !ag
+             call LIS_endrun() !ag
           endif !ag
-          if(HYMAP3_routing_struc(n)%enable2waycpl/=1)then !ag
-             write(LIS_logunit,*) '[ERR] ModelE thermodynamics requires HYMAP3 two-way Noah-MP coupling.' !ag
-          endif !ag
-          write(LIS_logunit,*) '[ERR] ModelE thermal runtime is not enabled in this source-integration package.' !ag
-          write(LIS_logunit,*) '[ERR] Noah-MP internal flux replacement, MPI and restart coupling remain to be linked.' !ag
+          if(.not.allocated(HYMAP3_routing_struc(n)%modele_ctx)) & !ag
+               allocate(HYMAP3_routing_struc(n)%modele_ctx(1)) !ag
+       case default !ag
+          write(LIS_logunit,*) '[ERR] Invalid HYMAP3 ModelE thermodynamics option.' !ag
+          call LIS_endrun() !ag
+       end select !ag
+    enddo !ag
+    !ag Separate HyMAP hydraulic restart from ModelE thermal initialization.
+    !ag 0 = cold-start ModelE from HYMAP3 current water volumes, even on HyMAP restart.
+    !ag 1 (default) = read ModelE fields if HyMAP itself is restarting.
+    if(any(HYMAP3_routing_struc(:)%modele_energy_option==2))then !ag
+       call ESMF_ConfigFindLabel(LIS_config, & !ag
+            "HYMAP3 ModelE initialization option:",rc=status) !ag
+       if(status==0)then !ag
+          call ESMF_ConfigGetAttribute(LIS_config,modele_init_choice,rc=status) !ag
+          call LIS_verify(status,'Invalid ModelE initialization option') !ag
+       endif !ag
+       if(modele_init_choice/=0.and.modele_init_choice/=1)then !ag
+          write(LIS_logunit,*) '[ERR] ModelE initialization option must be 0 or 1.' !ag
           call LIS_endrun() !ag
        endif !ag
-    enddo
+       do n=1,LIS_rc%nnest !ag
+          HYMAP3_routing_struc(n)%modele_init_option=modele_init_choice !ag
+       enddo !ag
+       write(LIS_logunit,*) '[INFO] ModelE initialization option: ',modele_init_choice !ag
+    endif !ag
+
+    !ag Require user-supplied temperature, not an invented forcing proxy.
+    if(any(HYMAP3_routing_struc(:)%modele_energy_option==2))then !ag
+       call ESMF_ConfigFindLabel(LIS_config, & !ag
+            "HYMAP3 ModelE initial water temperature (C):",rc=status) !ag
+       if(status/=0)then !ag
+          write(LIS_logunit,*) '[ERR] Missing explicitly prescribed ModelE initial temperature.' !ag
+          call LIS_endrun() !ag
+       endif !ag
+       call ESMF_ConfigGetAttribute(LIS_config,modele_init_temp,rc=status) !ag
+       call LIS_verify(status,'Invalid ModelE initial temperature') !ag
+       call ESMF_ConfigFindLabel(LIS_config, & !ag
+            "HYMAP3 ModelE lateral inflow temperature (C):",rc=status) !ag
+       if(status/=0)then !ag
+          write(LIS_logunit,*) '[ERR] Missing explicitly prescribed ModelE runoff temperature.' !ag
+          call LIS_endrun() !ag
+       endif !ag
+       call ESMF_ConfigGetAttribute(LIS_config,modele_lateral_temp,rc=status) !ag
+       call LIS_verify(status,'Invalid ModelE lateral inflow temperature') !ag
+       if(.not.ieee_is_finite(modele_init_temp).or. & !ag
+            .not.ieee_is_finite(modele_lateral_temp).or. & !ag
+            modele_init_temp<0..or.modele_init_temp>45..or. & !ag
+            modele_lateral_temp<0..or.modele_lateral_temp>45.)then !ag
+          write(LIS_logunit,*) '[ERR] Prescribed ModelE temperatures must be liquid water: 0-45 C.' !ag
+          call LIS_endrun() !ag
+       endif !ag
+       do n=1,LIS_rc%nnest !ag
+          if(HYMAP3_routing_struc(n)%modele_energy_option/=2)cycle !ag
+          HYMAP3_routing_struc(n)%modele_ctx(1)%configured_initial_temp_c= & !ag
+               real(modele_init_temp,kind=8) !ag
+          HYMAP3_routing_struc(n)%modele_ctx(1)%configured_lateral_temp_c= & !ag
+               real(modele_lateral_temp,kind=8) !ag
+       enddo !ag
+    endif !ag
 
     dwiflag=0
     call ESMF_ConfigFindLabel(LIS_config,&

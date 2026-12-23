@@ -392,7 +392,7 @@ subroutine HYMAP3_routing_run(n)
 
            !ag Populate real LIS meteorology once per routing alarm;
            !ag all ModelE thermal physics remains a SINGLE core substep call.
-           if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+           if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
               call HYMAP3_ModelE_map_LIS_forcing(n,m, & !ag
                    HYMAP3_routing_struc(n)%modele_ctx(m)%met, & !ag
                    me_forc_status,me_forc_reason) !ag
@@ -658,7 +658,7 @@ subroutine HYMAP3_routing_run(n)
 
         !ag Populate real LIS meteorology once per routing alarm;
         !ag all ModelE thermal physics remains a SINGLE core substep call.
-        if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+        if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
            call HYMAP3_ModelE_map_LIS_forcing(n,1, & !ag
                 HYMAP3_routing_struc(n)%modele_ctx(1)%met, & !ag
                 me_forc_status,me_forc_reason) !ag

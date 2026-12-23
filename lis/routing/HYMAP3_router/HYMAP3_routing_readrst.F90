@@ -27,6 +27,7 @@ subroutine HYMAP3_routing_readrst
   use ESMF
   use HYMAP3_routingMod, only : HYMAP3_routing_struc
   use HYMAP3_vectorRestartMod, only: HYMAP3_vector_verify_restart
+  use HYMAP3_ModelE_nativeRestartMod, only: HYMAP3_ModelE_read_native !ag
   use LIS_constantsMod, only: LIS_CONST_PATH_LEN
   use LIS_coreMod
   use LIS_fileIOMod
@@ -196,6 +197,9 @@ subroutine HYMAP3_routing_readrst
                    "BIFOUT_PRE")
            endif
         endif
+        if(HYMAP3_routing_struc(n)%modele_energy_option==2.and. & !ag
+             HYMAP3_routing_struc(n)%modele_init_option==1) & !ag
+             call HYMAP3_ModelE_read_native(n,ftn) !ag
 
 #if (defined USE_NETCDF3 || defined USE_NETCDF4)
         status = nf90_close(ftn)

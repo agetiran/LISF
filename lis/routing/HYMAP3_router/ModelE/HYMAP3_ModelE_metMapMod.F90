@@ -17,7 +17,7 @@ contains
     integer :: n
     status=1
     message='Invalid LIS-to-ModelE meteorology dimensions'
-    if(size(fields,1)/=7 .or. size(fields,2)<1)return
+    if((size(fields,1)/=7.and.size(fields,1)/=8) .or. size(fields,2)<1)return !ag
     n=size(fields,2)
     message='Nonfinite LIS meteorology'
     if(.not.all(ieee_is_finite(fields)))return
@@ -30,6 +30,9 @@ contains
     tmp%wind_ms=sqrt(fields(4,:)**2+fields(5,:)**2)
     tmp%swdown=fields(6,:)
     tmp%lwdown=fields(7,:)
+    allocate(tmp%snowfall_kgm2s(n)) !ag
+    tmp%snowfall_kgm2s=0._dp !ag Optional missing snowfall.
+    if(size(fields,1)==8)tmp%snowfall_kgm2s=fields(8,:) !ag
     message='Missing or out-of-range LIS meteorological forcing'
     if(.not.thermal_valid_met(tmp,n))return
     !ag Commit only after every cell passes strict validation.

@@ -2,7 +2,7 @@
 !ag Hydraulics authoritative; four conserved V/H states; water loss calculated
 !ag here MUST also be applied exactly once by HyMAP hydraulic driver.
 module HYMAP3_thermal_kernel
-  use, intrinsic :: iso_fortran_env, only: real64
+  use, intrinsic :: iso_fortran_env, only: real64,real32 !ag
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use HYMAP_MODELE_LAKES_ADAPT, only: LKMIX
   implicit none
@@ -13,17 +13,25 @@ module HYMAP3_thermal_kernel
   real(dp),parameter :: SIGMA=5.670374419e-8_dp,LV=2.501e6_dp,EPSW=0.97_dp
   real(dp),parameter :: CE=1.3e-3_dp,CH=1.3e-3_dp,CPA=1004._dp,ALBEDO=0.08_dp
   real(dp),parameter :: ZETA=0.35_dp,HCRIT=1._dp,UCRIT=0.15_dp,TOL=1.e-8_dp
+  real(dp),parameter,public :: SHALLOW_IMPLICIT_DEPTH=0.10_dp !ag Thermal integration switch, not an area cutoff.
   type,public :: thermal_state
      real(dp),allocatable :: volume(:,:,:),heat(:,:,:) ! (upper/deep,river/flood,cell); m3,J
      real(dp),allocatable :: evap_flux(:,:),latent_flux(:,:),mixed_depth(:,:) ! (river/flood,cell)
+     real(dp),allocatable :: ice_volume(:,:),snow_volume(:,:) !ag Water equivalent [m3].
+     real(dp),allocatable :: ice_heat(:,:),snow_heat(:,:) !ag Phase-inclusive enthalpy [J].
+     real(dp),allocatable :: bed_heat(:,:),bed_capacity(:,:),last_wet_area(:,:) !ag Persistent sediment/area.
   end type
   type,public :: thermal_meteorology
      real(dp),allocatable :: tair_k(:),qair(:),psurf_pa(:),wind_ms(:),swdown(:),lwdown(:)
+     real(dp),allocatable :: snowfall_kgm2s(:) !ag Optional actual LIS snowfall forcing.
   end type
   type,public :: energy_budget
      real(dp)::initial_j=0,final_j=0,runoff_j=0,withdrawn_j=0
      real(dp)::boundary_j=0,outlet_j=0,evap_sensible_j=0,atmospheric_j=0
      real(dp)::latent_j=0,conservation_residual_j=0,max_water_error_m3=0
+     real(dp)::roundoff_water_m3=0._dp,roundoff_enthalpy_j=0._dp !ag REAL32 reconciliation diagnostics
+     integer::no_surface_wet_count=0 !ag Wet volume with zero exposed area; no atmosphere flux.
+     real(dp)::no_surface_wet_max_m3=0._dp !ag Largest unexposed storage, diagnostic only.
   end type
   public::thermal_init,thermal_advance,thermal_temperature,thermal_bulk_temperature
   public::thermal_openwater_flux,thermal_predict_evaporation,thermal_valid_met
@@ -85,6 +93,14 @@ contains
     if(allocated(st%evap_flux))deallocate(st%evap_flux,st%latent_flux,st%mixed_depth)
     allocate(st%volume(2,2,n),st%heat(2,2,n), &
          st%evap_flux(2,n),st%latent_flux(2,n),st%mixed_depth(2,n))
+    if(allocated(st%ice_volume))deallocate(st%ice_volume,st%snow_volume, & !ag
+         st%ice_heat,st%snow_heat,st%bed_heat,st%bed_capacity,st%last_wet_area) !ag
+    allocate(st%ice_volume(2,n),st%snow_volume(2,n),st%ice_heat(2,n), & !ag
+         st%snow_heat(2,n),st%bed_heat(2,n),st%bed_capacity(2,n), & !ag
+         st%last_wet_area(2,n)) !ag
+    st%ice_volume=0._dp;st%snow_volume=0._dp !ag
+    st%ice_heat=0._dp;st%snow_heat=0._dp !ag
+    st%bed_heat=0._dp;st%bed_capacity=0._dp;st%last_wet_area=0._dp !ag
     st%volume=0._dp;st%heat=0._dp;st%evap_flux=MISSING
     st%latent_flux=MISSING;st%mixed_depth=MISSING
     do i=1,n
@@ -146,15 +162,20 @@ contains
        any(m%psurf_pa<30000._dp).or.any(m%psurf_pa>120000._dp).or. &
        any(m%qair<0._dp).or.any(m%qair>0.1_dp).or.any(m%wind_ms<0._dp).or. &
        any(m%wind_ms>100._dp).or.any(m%swdown<0._dp).or.any(m%lwdown<0._dp))return
+    if(allocated(m%snowfall_kgm2s))then !ag
+       if(size(m%snowfall_kgm2s)/=n)return !ag
+       if(.not.all(ieee_is_finite(m%snowfall_kgm2s)).or. & !ag
+            any(m%snowfall_kgm2s<0._dp))return !ag
+    endif !ag
     thermal_valid_met=.true.
   end function
 
   !ag PROVISIONAL bulk aerodynamic evaporation, not ModelE ATMOCN driver.
   !ag Calculated from upper WATER temperature, NOT Noah-MP PET or land ET.
   !ag Zero-wind gustiness and coefficients require validation/calibration.
-  !ag Outputs signed latent heat W/m2 and kg/m2/s: condensation allowed
-  !ag physically, but the v0.3 mass coupler rejects negative flux until
-  !ag a condensation-to-surface-water sink/source is implemented.
+  !ag Signed vapor exchange: positive evaporation removes water/energy;
+  !ag negative evaporation deposits dew and releases latent heat. !ag
+  !ag Condensate enters at the receiving water surface temperature. !ag
   subroutine thermal_openwater_flux(m,i,tw_c,e_kgm2s,le_wm2,sw_wm2,nonlatent_wm2,status)
     type(thermal_meteorology),intent(in)::m
     integer,intent(in)::i
@@ -180,10 +201,11 @@ contains
   !ag Call BEFORE HyMAP hydrodynamics, pass predicted volumes to hydraulic
   !ag withdrawal ONCE, and use exactly that volume in thermal_advance.
   !ag This predicts open-water flux; it does not modify water storage.
-  subroutine thermal_predict_evaporation(st,met,area,dt,evap_m3,flux_kgm2s,latent_wm2,status,why)
+  subroutine thermal_predict_evaporation(st,met,area,dt,evap_m3,flux_kgm2s,latent_wm2,status,why,shallow_target_water) !ag
     type(thermal_state),intent(in)::st
     type(thermal_meteorology),intent(in)::met
     real(dp),intent(in)::area(:,:),dt
+    real(dp),intent(in),optional::shallow_target_water(:,:) !ag Skip flux prediction for implicit thin-water step.
     real(dp),intent(out)::evap_m3(:,:),flux_kgm2s(:,:),latent_wm2(:,:)
     integer,intent(out)::status
     character(*),intent(out)::why
@@ -195,13 +217,23 @@ contains
     if(any(shape(area)/=[2,n]).or.any(shape(evap_m3)/=[2,n]).or. &
        any(shape(flux_kgm2s)/=[2,n]).or.any(shape(latent_wm2)/=[2,n]))return
     if(dt<=0._dp.or..not.thermal_valid_met(met,n))return
+    if(.not.all(ieee_is_finite(area)).or.any(area<0._dp))return !ag
+    if(present(shallow_target_water))then !ag
+       if(any(shape(shallow_target_water)/=[2,n]))return !ag
+       if(.not.all(ieee_is_finite(shallow_target_water)))return !ag
+       if(any(shallow_target_water<0._dp))return !ag
+    endif !ag
     do i=1,n
        do c=1,2
+          if(present(shallow_target_water))then !ag
+             if(shallow_target_water(c,i)<=0._dp)cycle !ag No water remains after routing.
+             if(area(c,i)>0._dp)then !ag
+                if(shallow_target_water(c,i)/area(c,i)<=SHALLOW_IMPLICIT_DEPTH)cycle !ag
+             endif !ag
+          endif !ag
           v=sum(st%volume(:,c,i))
           if(v<=0._dp)cycle
-          if(area(c,i)<=0._dp)then
-             why='water exists but open-water area is missing';return
-          endif
+          if(area(c,i)==0._dp)cycle !ag No exposed water surface: zero surface evaporation.
           t=temperature(st,1,c,i)
           if(t<=MISSING)then
              why='upper water temperature is missing';return
@@ -210,13 +242,20 @@ contains
           if(rc/=0)then
              why='cannot calculate open-water flux';return
           endif
-          if(e<0._dp)then
-             why='condensation is not implemented; cannot silently clip negative evaporation';return
-          endif
+          !ag Preserve the signed vapor flux: a negative evaporation value
+          !ag is atmospheric condensation and increases HyMAP water storage.
           evap_m3(c,i)=e*area(c,i)*dt/RHO
-          if(evap_m3(c,i)>v)then
-             why='predicted evaporation exceeds available water';return
-          endif
+          if(present(shallow_target_water))then !ag
+             !ag Hydraulic lateral/network additions precede evaporation; use
+             !ag final pre-evaporation water rather than stale old storage.
+             if(evap_m3(c,i)>shallow_target_water(c,i))then !ag
+                why='predicted evaporation exceeds post-routing water';return !ag
+             endif !ag
+          else !ag
+             if(evap_m3(c,i)>v)then
+                why='predicted evaporation exceeds available water';return
+             endif
+          endif !ag
           flux_kgm2s(c,i)=e;latent_wm2(c,i)=le
        enddo
     enddo
@@ -241,32 +280,194 @@ contains
     integer,intent(in)::c,i
     real(dp),intent(in)::area,h,u,dt
     integer,intent(out)::status
-    real(dp)::total,t1,t2,z,v1,m(2),e(2),heat_tot
+    real(dp)::total,t1,t2,z,v1,m(2),e(2),heat_tot,h_mix !ag
     status=1;total=sum(st%volume(:,c,i));heat_tot=sum(st%heat(:,c,i))
     if(total<=0._dp)then
        st%volume(:,c,i)=0._dp;st%heat(:,c,i)=0._dp;status=0;return
     endif
-    if(h<=0._dp.or.area<=0._dp)return
-    if(.not.thermal_two_layers(h,u))then
+    if(area<=0._dp)then !ag A wet compartment requires physical wet area.
+       status=2;return !ag
+    endif !ag
+    !ag Depth was calculated BEFORE routing/runoff; newly wetted cells may
+    !ag have positive post-substep water volume and a stale zero depth.
+    !ag Use a conservative mean wet-column depth V/A for thermal mixing ONLY.
+    h_mix=h !ag
+    if(h_mix<=0._dp)then !ag
+       h_mix=total/area !ag
+       if(.not.ieee_is_finite(h_mix).or.h_mix<=0._dp)then !ag
+          status=3;return !ag
+       endif !ag
+    endif !ag
+    if(.not.thermal_two_layers(h_mix,u))then
        st%volume(1,c,i)=total;st%volume(2,c,i)=0._dp
        st%heat(1,c,i)=heat_tot;st%heat(2,c,i)=0._dp
        status=0;return
     endif
     if(st%volume(2,c,i)<=0._dp.or.st%volume(1,c,i)<=0._dp)then
        !ag Splitting a fully mixed column never changes total enthalpy.
-       z=mixed_depth(h,u,0._dp);v1=total*z/h
+       z=mixed_depth(h_mix,u,0._dp);v1=total*z/h_mix
        st%volume(1,c,i)=v1;st%volume(2,c,i)=total-v1
        st%heat(1,c,i)=heat_tot*v1/total;st%heat(2,c,i)=heat_tot-st%heat(1,c,i)
     endif
     t1=temperature(st,1,c,i);t2=temperature(st,2,c,i)
-    z=mixed_depth(h,u,max(0._dp,t1-t2))
+    z=mixed_depth(h_mix,u,max(0._dp,t1-t2))
     m=RHO*st%volume(:,c,i)/area;e=st%heat(:,c,i)/area
-    call LKMIX(m,e,h,0._dp,0._dp,dt,z) !ag original ModelE mixing adapted for dynamic MINMLD
+    call LKMIX(m,e,h_mix,0._dp,0._dp,dt,z) !ag original ModelE mixing adapted for dynamic MINMLD
     st%volume(:,c,i)=m*area/RHO;st%heat(:,c,i)=e*area
-    if(any(st%volume(:,c,i)<-1.e-10_dp))return
-    if(abs(sum(st%heat(:,c,i))-heat_tot)>1.e-10_dp*max(1._dp,abs(heat_tot)))return
+    if(.not.all(ieee_is_finite(st%volume(:,c,i))).or. & !ag
+         .not.all(ieee_is_finite(st%heat(:,c,i))))then !ag
+       status=6;return !ag
+    endif !ag
+    if(any(st%volume(:,c,i)<-1.e-10_dp))then !ag
+       status=4;return !ag
+    endif !ag
+    if(abs(sum(st%heat(:,c,i))-heat_tot)>1.e-10_dp*max(1._dp,abs(heat_tot)))then !ag
+       status=5;return !ag
+    endif !ag
     status=0
   end subroutine
+
+  !ag Implicit one-layer open-water heat/evaporation update for shallow reaches.
+  !ag Full HyMAP open-water surface area is maintained. No temperature clipping,
+  !ag fabricated water, or discarded water enthalpy. All fluxes use the
+  !ag solved water temperature, rather than the old explicit value.
+  !ag When all water evaporates, the wet exposure interval ends at dry-out;
+  !ag radiation falling on the dry bed thereafter is not a water heat flux.
+  subroutine thermal_implicit_shallow(st,met,i,c,a,dt,evap_vol,atmo_j, & !ag
+       latent_j,evap_sens_j,status,why) !ag
+    type(thermal_state),intent(inout)::st !ag
+    type(thermal_meteorology),intent(in)::met !ag
+    integer,intent(in)::i,c !ag
+    real(dp),intent(in)::a,dt !ag
+    real(dp),intent(out)::evap_vol,atmo_j,latent_j,evap_sens_j !ag
+    integer,intent(out)::status !ag
+    character(*),intent(out)::why !ag
+    real(dp)::v0,h0,t0,tend,lo,hi,mid,flo,fhi,fmid,e,le,sw,ns,qnet, & !ag
+         duration,dv,ef,lf,swf,nsf,full_flo,full_fhi !ag
+    integer::it,rc !ag
+    logical::full_bracket,needs_dryout !ag
+    status=1;why='invalid shallow thermal state' !ag
+    evap_vol=0._dp;atmo_j=0._dp;latent_j=0._dp;evap_sens_j=0._dp !ag
+    v0=sum(st%volume(:,c,i));h0=sum(st%heat(:,c,i)) !ag
+    if(v0<=0._dp.or.a<=0._dp.or.dt<=0._dp)return !ag
+    t0=h0/(RHO*CP*v0) !ag
+    if(.not.ieee_is_finite(t0).or.t0<0._dp.or.t0>45._dp)return !ag
+    lo=0._dp;hi=45._dp !ag
+    call residual(lo,0,flo,rc) !ag
+    if(rc/=0)return !ag
+    call residual(hi,0,fhi,rc) !ag
+    if(rc/=0)return !ag
+    full_flo=flo;full_fhi=fhi !ag Preserve full-step residual diagnostics.
+    full_bracket=(flo<=0._dp.and.fhi>=0._dp) !ag
+    needs_dryout=.false. !ag
+    duration=dt !ag
+    if(full_bracket)then !ag
+       do it=1,68 !ag Monotone full-interval liquid root.
+          mid=0.5_dp*(lo+hi) !ag
+          call residual(mid,0,fmid,rc) !ag
+          if(rc/=0)return !ag
+          if(fmid>0._dp)then !ag
+             hi=mid !ag
+          else !ag
+             lo=mid !ag
+          endif !ag
+          if(hi-lo<=1.e-10_dp)exit !ag
+       enddo !ag
+       tend=0.5_dp*(lo+hi) !ag
+       call thermal_openwater_flux(met,i,tend,e,le,sw,ns,rc) !ag
+       if(rc/=0)return !ag
+       !ag Signed dv: evaporation positive; condensation negative.
+       dv=e*a*dt/RHO !ag
+       needs_dryout=(dv>v0) !ag
+    else if(full_flo<=0._dp.and.full_fhi<0._dp)then !ag
+       !ag Even if a full-interval liquid root is too hot, a tiny wet
+       !ag compartment may have evaporated COMPLETELY before dt. Solve the
+       !ag physical dry-out branch first, not the fictitious full-time flux.
+       needs_dryout=.true. !ag
+    else !ag
+       call failure_detail('BELOW_ZERO') !ag Missing freezing/ice physics.
+       return !ag
+    endif !ag
+    if(needs_dryout)then !ag
+       !ag Solve end-of-wetting temperature and wet duration, conserving
+       !ag water and enthalpy. No full-timestep radiation after dry-out.
+       lo=0._dp;hi=45._dp !ag
+       call residual(lo,1,flo,rc) !ag
+       if(rc/=0)return !ag
+       call residual(hi,1,fhi,rc) !ag
+       if(rc/=0)return !ag
+       if(flo>0._dp.or.fhi<0._dp)then !ag
+          call failure_detail('DRYOUT_NO_LIQUID_ROOT') !ag
+          return !ag
+       endif !ag
+       do it=1,68 !ag
+          mid=0.5_dp*(lo+hi) !ag
+          call residual(mid,1,fmid,rc) !ag
+          if(rc/=0)return !ag
+          if(fmid>0._dp)then !ag
+             hi=mid !ag
+          else !ag
+             lo=mid !ag
+          endif !ag
+          if(hi-lo<=1.e-10_dp)exit !ag
+       enddo !ag
+       tend=0.5_dp*(lo+hi) !ag
+       call thermal_openwater_flux(met,i,tend,e,le,sw,ns,rc) !ag
+       if(rc/=0.or.e<=0._dp)then !ag
+          call failure_detail('DRYOUT_NO_EVAPORATION') !ag
+          return !ag
+       endif !ag
+       duration=RHO*v0/(e*a) !ag
+       if(duration>dt*(1._dp+1.e-8_dp).or.duration<0._dp)then !ag
+          call failure_detail('ABOVE_45') !ag No dry-out within dt.
+          return !ag
+       endif !ag
+       duration=min(dt,duration);dv=v0 !ag
+    endif !ag
+    qnet=sw+ns-le !ag
+    atmo_j=qnet*a*duration !ag
+    latent_j=le*a*duration !ag
+    evap_sens_j=RHO*CP*dv*tend !ag Signed sensible water enthalpy. !ag
+    st%volume(:,c,i)=[max(0._dp,v0-dv),0._dp] !ag Includes condensation. !ag
+    st%heat(:,c,i)=[RHO*CP*st%volume(1,c,i)*tend,0._dp] !ag
+    if(abs(sum(st%heat(:,c,i))-h0-atmo_j+evap_sens_j)> & !ag
+         3.e-9_dp*max(1._dp,abs(h0),abs(atmo_j),abs(evap_sens_j)))then !ag
+       why='shallow implicit heat/evaporation conservation failed' !ag
+       return !ag
+    endif !ag
+    evap_vol=dv !ag
+    st%evap_flux(c,i)=RHO*dv/(a*dt) !ag
+    st%latent_flux(c,i)=LV*st%evap_flux(c,i) !ag
+    if(st%volume(1,c,i)>0._dp)then !ag
+       st%mixed_depth(c,i)=st%volume(1,c,i)/a !ag
+    else !ag
+       st%mixed_depth(c,i)=MISSING !ag
+    endif !ag
+    status=0;why='ok' !ag
+  contains !ag
+    subroutine failure_detail(cause) !ag
+      character(*),intent(in)::cause !ag
+      !ag f0/f45 are energy residuals in joules, not temperature changes.
+      write(why,'(a,7(a,es11.3))') trim(cause), & !ag
+           ' T0_C=',t0,' V_m3=',v0,' A_m2=',a, & !ag
+           ' dt_s=',dt,' Tair_K=',met%tair_k(i), & !ag
+           ' f0_J=',full_flo,' f45_J=',full_fhi !ag
+    end subroutine failure_detail !ag
+    subroutine residual(tc,mode,f,code) !ag
+      real(dp),intent(in)::tc !ag
+      integer,intent(in)::mode !ag 0 full-step; 1 drying-time heat balance.
+      real(dp),intent(out)::f !ag
+      integer,intent(out)::code !ag
+      call thermal_openwater_flux(met,i,tc,ef,lf,swf,nsf,code) !ag
+      f=0._dp !ag
+      if(code/=0)return !ag
+      if(mode==0)then !ag
+         f=RHO*CP*v0*(tc-t0)-dt*a*(swf+nsf-lf) !ag
+      else !ag
+         f=CP*ef*(tc-t0)-(swf+nsf-lf) !ag
+      endif !ag
+    end subroutine residual !ag
+  end subroutine thermal_implicit_shallow !ag
 
   !ag Edge donor/receiver are explicit IDs, 0 means external boundary.
   !ag edge volumes are POSITIVE; reverse flows reverse IDs. This avoids
@@ -276,7 +477,8 @@ contains
   !ag operation: unexplained hydraulic changes cause a hard error.
   subroutine thermal_advance(st,dt,oldwater,newwater,lateral_m3,lateral_t, &
        evap_m3,area,depth,velocity,river_to_flood,donor,receiver,edge_comp, &
-       edge_m3,boundary_t,met,budget,status,why)
+       edge_m3,boundary_t,met,budget,status,why,implicit_shallow,adaptive_evap_m3, & !ag
+       staging_roundoff_m3,skip_surface_flux) !ag
     type(thermal_state),intent(inout)::st
     real(dp),intent(in)::dt,oldwater(:,:),newwater(:,:),lateral_m3(:,:),lateral_t(:,:), &
          evap_m3(:,:),area(:,:),depth(:,:),velocity(:,:),river_to_flood(:), &
@@ -286,10 +488,34 @@ contains
     type(energy_budget),intent(out)::budget
     integer,intent(out)::status
     character(*),intent(out)::why
+    logical,intent(in),optional::skip_surface_flux !ag Full inland physics handles it separately.
+    logical,intent(in),optional::implicit_shallow !ag Opt-in only for new shallow pilot.
+    real(dp),intent(out),optional::adaptive_evap_m3(:,:) !ag Actual integrated loss [m3].
+    real(dp),intent(in),optional::staging_roundoff_m3(:,:) !ag Bounded native stage rounding [m3].
+    logical::use_implicit !ag
+    real(dp)::shallow_evap,shallow_atmo,shallow_latent,shallow_sensible !ag
+    character(256)::shallow_why !ag
     real(dp),allocatable::outvol(:,:),packetv(:,:,:),packeth(:,:,:)
     real(dp)::v,h(2),vout(2),t,sw,ns,le,e,penetrate,diff,tot
+    real(dp)::mass_scale,roundtol,fraction,heat_before !ag Precision-limited mass projection
+    real(dp)::stage_delta,edge_net !ag Explicit stage-rounding and network diagnostics.
+    real(dp)::roundoff_v_layer(2),roundoff_h_layer(2) !ag
+    real(dp)::t_before_flux !ag Preserve premixing temperature for failures.
     integer::n,ne,i,c,j,k,rc
     budget=energy_budget();status=1;why='invalid thermal step'
+    use_implicit=.false. !ag
+    if(present(implicit_shallow))use_implicit=implicit_shallow !ag
+    if(use_implicit.and..not.present(adaptive_evap_m3))then !ag
+       why='shallow implicit step needs actual evaporation output';return !ag
+    endif !ag
+    if(present(adaptive_evap_m3))then !ag
+       if(any(shape(adaptive_evap_m3)/=shape(newwater)))return !ag
+       adaptive_evap_m3=0._dp !ag
+    endif !ag
+    if(present(staging_roundoff_m3))then !ag
+       if(any(shape(staging_roundoff_m3)/=shape(newwater)))return !ag
+       if(.not.all(ieee_is_finite(staging_roundoff_m3)))return !ag
+    endif !ag
     if(.not.allocated(st%volume).or..not.allocated(st%heat))return
     n=size(st%volume,3);ne=size(donor)
     if(any(shape(st%volume)/=[2,2,n]).or.any(shape(st%heat)/=[2,2,n]))return
@@ -305,7 +531,7 @@ contains
        .not.all(ieee_is_finite(area)).or..not.all(ieee_is_finite(depth)).or. &
        .not.all(ieee_is_finite(velocity)).or..not.all(ieee_is_finite(river_to_flood)).or. &
        .not.all(ieee_is_finite(edge_m3)))return
-    if(any(oldwater<0._dp).or.any(newwater<0._dp).or.any(evap_m3<0._dp).or. &
+    if(any(oldwater<0._dp).or.any(newwater<0._dp).or. & !ag Signed atmospheric exchange is permitted.
        any(area<0._dp).or.any(depth<0._dp).or.any(edge_m3<0._dp))return
     if(any(donor<0).or.any(donor>n).or.any(receiver<0).or.any(receiver>n).or. &
        any(donor==receiver).or.any(edge_comp<1).or.any(edge_comp>2))return
@@ -336,11 +562,24 @@ contains
              endif
              budget%withdrawn_j=budget%withdrawn_j+sum(h)
           endif
-          call take(st,c,i,evap_m3(c,i),vout,h,rc)
-          if(rc/=0)then
-             why='evaporation exceeds storage';return
-          endif
-          budget%evap_sensible_j=budget%evap_sensible_j+sum(h)
+          if(evap_m3(c,i)>=0._dp)then !ag Evaporation takes mass and sensible heat.
+             call take(st,c,i,evap_m3(c,i),vout,h,rc)
+             if(rc/=0)then
+                why='evaporation exceeds storage';return
+             endif
+             budget%evap_sensible_j=budget%evap_sensible_j+sum(h)
+          else !ag Condensation: signed latent flux heats newly deposited water.
+             if(sum(st%volume(:,c,i))<=0._dp)then !ag
+                why='condensation needs an existing wet surface';return !ag
+             endif !ag
+             t=temperature(st,1,c,i) !ag Condensate thermal equilibrium at surface.
+             if(.not.ieee_is_finite(t).or.t<0._dp.or.t>45._dp)then !ag
+                why='condensation surface temperature is invalid';return !ag
+             endif !ag
+             v=-evap_m3(c,i) !ag Positive deposited volume.
+             call give(st,c,i,[v,0._dp],[RHO*CP*v*t,0._dp]) !ag
+             budget%evap_sensible_j=budget%evap_sensible_j-RHO*CP*v*t !ag
+          endif !ag
        enddo
     enddo
     !ag Explicit signed redistribution, transfers the donor's layer enthalpy.
@@ -359,6 +598,37 @@ contains
           call give(st,RIVER,i,vout,h)
        endif
     enddo
+    !ag HYMAP3_calc_fldstg_lev uses REAL32 storage, and independently
+    !ag rounds the two post-repartition compartment volumes. Represent its
+    !ag explicitly verified small total residual in the LARGER compartment
+    !ag before network advection. Preserve layer temperatures and account
+    !ag for this numerical mass/enthalpy adjustment in the energy ledger.
+    if(present(staging_roundoff_m3))then !ag
+       do i=1,n !ag
+          do c=1,2 !ag
+             stage_delta=staging_roundoff_m3(c,i) !ag
+             if(stage_delta==0._dp)cycle !ag
+             tot=sum(st%volume(:,c,i)) !ag
+             if(tot<=0._dp.or.tot+stage_delta<0._dp)then !ag
+                why='stage rounding correction lacks a thermal donor';return !ag
+             endif !ag
+             heat_before=sum(st%heat(:,c,i)) !ag
+             if(stage_delta>0._dp)then !ag
+                roundoff_v_layer=st%volume(:,c,i)*stage_delta/tot !ag
+                roundoff_h_layer=st%heat(:,c,i)*stage_delta/tot !ag
+                call give(st,c,i,roundoff_v_layer,roundoff_h_layer) !ag
+             else !ag
+                call take(st,c,i,-stage_delta,roundoff_v_layer,roundoff_h_layer,rc) !ag
+                if(rc/=0)then !ag
+                   why='stage rounding withdrawal exceeded available storage';return !ag
+                endif !ag
+             endif !ag
+             budget%roundoff_water_m3=budget%roundoff_water_m3+abs(stage_delta) !ag
+             budget%roundoff_enthalpy_j=budget%roundoff_enthalpy_j+ & !ag
+                  sum(st%heat(:,c,i))-heat_before !ag
+          enddo !ag
+       enddo !ag
+    endif !ag
     !ag Simultaneous outgoing edge abstraction prevents edge-order artifacts.
     do j=1,ne
        if(donor(j)>0)outvol(edge_comp(j),donor(j))= &
@@ -398,30 +668,116 @@ contains
        do c=1,2
           tot=sum(st%volume(:,c,i));diff=newwater(c,i)-tot
           budget%max_water_error_m3=max(budget%max_water_error_m3,abs(diff))
-          if(abs(diff)>TOL*max(1._dp,tot,newwater(c,i)))then
-             write(why,'(a,i0,a,i0,a,es12.4)')'untracked water at cell ',i, &
-                  ' compartment ',c,': ',diff;return
-          endif
+          !ag HyMAP uses REAL32 storage and REAL32 arithmetic for its
+          !ag hydraulic fluxes. The thermal ledger uses REAL64, so a
+          !ag few REAL32 rounding units are expected, especially where
+          !ag opposing inflow/outflow and river/flood exchanges cancel.
+          !ag Bound the discrepancy by the scale of ACTUAL known inputs,
+          !ag not by a fixed m3 offset or unconstrained hidden inflow.
+          mass_scale=max(1._dp,abs(oldwater(c,i)),abs(newwater(c,i)), & !ag
+               abs(lateral_m3(c,i)),abs(evap_m3(c,i)),abs(river_to_flood(i))) !ag
+          do j=1,ne !ag
+             if(edge_comp(j)/=c)cycle !ag
+             if(donor(j)==i.or.receiver(j)==i) & !ag
+                  mass_scale=max(mass_scale,abs(edge_m3(j))) !ag
+          enddo !ag
+          roundtol=8._dp*real(epsilon(1._real32),dp)*mass_scale !ag
+          if(abs(diff)>roundtol)then !ag
+             edge_net=0._dp !ag Diagnose whether remaining error is a hydraulic flux issue.
+             do j=1,ne !ag
+                if(edge_comp(j)/=c)cycle !ag
+                if(receiver(j)==i)edge_net=edge_net+edge_m3(j) !ag
+                if(donor(j)==i)edge_net=edge_net-edge_m3(j) !ag
+             enddo !ag
+             stage_delta=0._dp !ag
+             if(present(staging_roundoff_m3))stage_delta=staging_roundoff_m3(c,i) !ag
+             write(why,'(a,i0,a,i0,7(a,es12.4))') & !ag
+                  'untracked water at cell ',i,' compartment ',c, & !ag
+                  ' diff_m3=',diff,' allowance_m3=',roundtol, & !ag
+                  ' hydraulic_volume_m3=',newwater(c,i), & !ag
+                  ' stage_roundoff_m3=',stage_delta, & !ag
+                  ' old_m3=',oldwater(c,i),' lateral_m3=',lateral_m3(c,i), & !ag
+                  ' edge_net_m3=',edge_net !ag
+             return !ag
+          endif !ag
+          !ag Align both layers with the EXACT hydraulic REAL32 storage.
+          !ag This is a tracked numerical projection, NOT extra runoff.
+          !ag Rescale enthalpy with volume, retaining layer temperature.
+          if(diff/=0._dp)then !ag
+             if(tot<=0._dp.and.newwater(c,i)>0._dp)then !ag
+                why='untracked newly wetted cell has no thermal donor';return !ag
+             endif !ag
+             heat_before=sum(st%heat(:,c,i)) !ag
+             if(tot>0._dp)then !ag
+                fraction=newwater(c,i)/tot !ag
+                st%volume(:,c,i)=st%volume(:,c,i)*fraction !ag
+                st%heat(:,c,i)=st%heat(:,c,i)*fraction !ag
+             endif !ag
+             budget%roundoff_water_m3=budget%roundoff_water_m3+abs(diff) !ag
+             budget%roundoff_enthalpy_j=budget%roundoff_enthalpy_j+ & !ag
+                  sum(st%heat(:,c,i))-heat_before !ag
+             tot=sum(st%volume(:,c,i)) !ag
+          endif !ag
           if(tot<=0._dp)then
              st%evap_flux(c,i)=MISSING
              st%latent_flux(c,i)=MISSING
              st%mixed_depth(c,i)=MISSING
              cycle
           endif
-          if(area(c,i)<=0._dp)then
-             why='wet storage has no wet surface area';return
+          if(area(c,i)==0._dp)then !ag HyMAP may report zero wet area during wetting transitions.
+             !ag Retain volume/enthalpy and all routed transfers; A=0 implies
+             !ag zero atmospheric heat and evaporation for this substep.
+             !ag Track positive wet volume so persistent geometry inconsistencies
+             !ag remain identifiable rather than being silently concealed.
+             budget%no_surface_wet_count=budget%no_surface_wet_count+1 !ag
+             budget%no_surface_wet_max_m3=max(budget%no_surface_wet_max_m3,tot) !ag
+             st%evap_flux(c,i)=MISSING !ag No defined W/m2 flux without an area.
+             st%latent_flux(c,i)=MISSING !ag
+             st%mixed_depth(c,i)=MISSING !ag
+             cycle !ag
           endif
+          if(present(skip_surface_flux))then !ag
+             if(skip_surface_flux)then !ag
+                call thermal_remix(st,c,i,area(c,i),depth(c,i),velocity(c,i),dt,rc) !ag
+                if(rc/=0)then !ag
+                   write(why,'(a,i0,a,i0,a,i0)') & !ag
+                        'full ModelE vertical mixing failed cell=',i,' comp=',c,' status=',rc !ag
+                   return !ag
+                endif !ag
+                st%mixed_depth(c,i)=st%volume(1,c,i)/ & !ag
+                     max(1.e-12_dp,tot)*max(0._dp,depth(c,i)) !ag
+                cycle !ag All surface/phase/bed physics in full solver.
+             endif !ag
+          endif !ag
+          if(use_implicit)then !ag
+             if(tot/area(c,i)<=SHALLOW_IMPLICIT_DEPTH.and.evap_m3(c,i)==0._dp)then !ag
+                !ag Do not recompute evaporation already predicted for a deep-water step.
+                call thermal_implicit_shallow(st,met,i,c,area(c,i),dt, & !ag
+                     shallow_evap,shallow_atmo,shallow_latent, & !ag
+                     shallow_sensible,rc,shallow_why) !ag
+                if(rc/=0)then !ag
+                   write(why,'(a,i0,a,i0,2a)')'shallow cell=',i, & !ag
+                        ' comp=',c,': ',trim(shallow_why) !ag
+                   return !ag
+                endif !ag
+                adaptive_evap_m3(c,i)=shallow_evap !ag
+                budget%atmospheric_j=budget%atmospheric_j+shallow_atmo !ag
+                budget%latent_j=budget%latent_j+shallow_latent !ag
+                budget%evap_sensible_j=budget%evap_sensible_j+shallow_sensible !ag
+                cycle !ag
+             endif !ag
+          endif !ag
           t=temperature(st,1,c,i)
           if(t<=MISSING)then
              why='upper thermal layer is dry';return
           endif
+          t_before_flux=t !ag Capture temperature before atmosphere and mixing.
           call thermal_openwater_flux(met,i,t,e,le,sw,ns,rc)
           if(rc/=0)then
              why='open-water surface flux failed';return
           endif
-          if(e<0._dp)then
-             why='condensation not supported in v0.3';return
-          endif
+          !ag Negative e is allowed; the latent term is based on the
+          !ag signed mass actually transferred by the hydraulic caller.
           !ag Actual hydraulic evaporation is predicted at the start of
           !ag the routing step; calculate latent heat from THAT exact mass,
           !ag not a recomputed post-routing aerodynamic flux.
@@ -439,15 +795,29 @@ contains
           budget%latent_j=budget%latent_j+dt*area(c,i)*le
           budget%atmospheric_j=budget%atmospheric_j+dt*area(c,i)*(ns+sw-le)
           call thermal_remix(st,c,i,area(c,i),depth(c,i),velocity(c,i),dt,rc)
-          if(rc/=0)then
-             why='ModelE mixed-layer remapping failed';return
-          endif
-          st%mixed_depth(c,i)=depth(c,i)*st%volume(1,c,i)/max(tot,1.e-12_dp)
+          if(rc/=0)then !ag Report exact failed reach/compartment, not a generic error.
+             write(why,'(a,i0,a,i0,a,i0,a,es12.4,a,es12.4,a,es12.4)') & !ag
+                  'ModelE remix status=',rc,' cell=',i,' comp=',c, & !ag
+                  ' depth_m=',depth(c,i),' vol_m3=',tot,' area_m2=',area(c,i) !ag
+             return !ag
+          endif !ag
+          !ag For newly wetted cells the hydraulic depth may still be zero.
+          st%mixed_depth(c,i)=merge(depth(c,i),tot/area(c,i),depth(c,i)>0._dp)* & !ag
+               st%volume(1,c,i)/max(tot,1.e-12_dp) !ag
           do k=1,2
              if(st%volume(k,c,i)<=0._dp)cycle
              t=temperature(st,k,c,i)
              if(.not.ieee_is_finite(t).or.t<0._dp.or.t>45._dp)then
-                why='liquid temperature out of bounds; ice physics missing';return
+                !ag Expose both overcooling and overheating before changing physics.
+                !ag T_before_flux and Qnet are diagnostic, not a new heat source.
+                write(why,'(a,i0,a,i0,a,i0,8(a,es12.4))') & !ag
+                     'ModelE T limit cell=',i,' comp=',c,' layer=',k, & !ag
+                     ' T_C=',t,' Tprev_C=',t_before_flux, & !ag
+                     ' V_m3=',sum(st%volume(:,c,i)), & !ag
+                     ' A_m2=',area(c,i),' dt_s=',dt, & !ag
+                     ' Qnet_Wm2=',ns+sw-le,' SW_Wm2=',sw, & !ag
+                     ' Tair_K=',met%tair_k(i) !ag
+                return !ag
              endif
           enddo
        enddo
@@ -455,7 +825,8 @@ contains
     budget%final_j=sum(st%heat)
     budget%conservation_residual_j=budget%final_j-budget%initial_j-budget%runoff_j+ &
          budget%withdrawn_j-budget%boundary_j+budget%outlet_j+ &
-         budget%evap_sensible_j-budget%atmospheric_j
+         budget%evap_sensible_j-budget%atmospheric_j- & !ag
+         budget%roundoff_enthalpy_j !ag Explicitly account for numerical projection.
     if(abs(budget%conservation_residual_j)>1.e-9_dp* &
        max(1._dp,abs(budget%initial_j),abs(budget%final_j)))then
        why='thermal energy residual exceeds conservation tolerance';return

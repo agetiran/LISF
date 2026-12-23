@@ -56,6 +56,7 @@ subroutine HYMAP3_model_core(n, m, it, mis, nseqall, nz, time, dt,  & !ag
   use HYMAP3_routingMod
   use HYMAP3_thermal_kernel, only: dp,energy_budget !ag
   use HYMAP3_ModelE_substepMod, only: HYMAP3_ModelE_step !ag
+  use HYMAP3_thermal_hydraulic_exchange, only: thermal_limit_donor_discharge !ag
   use HYMAP3_urbanMod
   use LIS_coreMod
   use LIS_logMod
@@ -132,7 +133,7 @@ subroutine HYMAP3_model_core(n, m, it, mis, nseqall, nz, time, dt,  & !ag
   ! the previous state and is read/updated by urban drainage. The original
   ! INTENT(OUT) incorrectly declares it undefined on entry.
   real,    intent(inout) :: rivsto(nseqall)      !river storage [m3]
-  real,    intent(out) :: fldsto(nseqall)       !floodplain storage   [m3]
+  real,    intent(inout) :: fldsto(nseqall)       !floodplain storage [m3] !ag
   real,    intent(out) :: surfws(nseqall)       !surface water storage   [mm]
   real,    intent(out) :: rivdph(nseqall)       !river depth [m]
   real,    intent(out) :: rivvel(nseqall)       !river flow velocity [m/s]
@@ -260,6 +261,12 @@ subroutine HYMAP3_model_core(n, m, it, mis, nseqall, nz, time, dt,  & !ag
   real(dp),allocatable :: me_old(:,:),me_staged(:,:),me_postflow(:,:), &
        me_final(:,:),me_lateral(:,:),me_area_r(:),me_area_f(:) !ag
   type(energy_budget) :: me_budget !ag
+  real :: me_geom_rivsto,me_geom_fldsto !ag Geometry-only scratch volumes.
+  real,allocatable :: me_before_qr(:),me_before_qf(:) !ag Track edited fluxes/momentum.
+  real(dp) :: me_trimmed_m3 !ag Donor-limited volume before routing.
+  integer :: me_limited_reaches !ag Number of donor-compartment corrections.
+  integer,allocatable :: me_down_local(:),me_out_local(:),me_global_to_local(:) !ag
+  integer :: me_gid,me_dest_gid,me_j !ag
   integer :: me_status !ag
   character(256) :: me_reason !ag
   ! Previously, local depths were read directly during the cell loop.
@@ -275,7 +282,16 @@ subroutine HYMAP3_model_core(n, m, it, mis, nseqall, nz, time, dt,  & !ag
   fslpmax = HYMAP3_routing_struc(n)%fslpmax
 
   ! ================================================
-  if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+     !ag Prohibit untracked hydraulic transfers before a single ModelE call.
+     if(resopflag/=0.or.HYMAP3_routing_struc(n)%bifflag/=0.or. & !ag
+          HYMAP3_routing_struc(n)%managflag/=0.or. & !ag
+          HYMAP3_routing_struc(n)%insertflag/=0.or. & !ag
+          HYMAP3_routing_struc(n)%sealevelflag/=0.or. & !ag
+          flowtype==4.or.linres/=0.or.dwiflag/=0)then !ag
+        write(LIS_logunit,*) '[ERR] ModelE pilot: hydraulic operator lacks a complete heat ledger.' !ag
+        call LIS_endrun() !ag
+     endif !ag
      allocate(me_old(2,nseqall),me_staged(2,nseqall), & !ag
           me_postflow(2,nseqall),me_final(2,nseqall), & !ag
           me_lateral(2,nseqall),me_area_r(nseqall),me_area_f(nseqall)) !ag
@@ -331,7 +347,7 @@ subroutine HYMAP3_model_core(n, m, it, mis, nseqall, nz, time, dt,  & !ag
   enddo
 
 
-  if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
      me_staged(1,:)=real(rivsto,dp) !ag
      me_staged(2,:)=real(fldsto,dp) !ag
   endif !ag
@@ -1033,13 +1049,93 @@ subroutine HYMAP3_model_core(n, m, it, mis, nseqall, nz, time, dt,  & !ag
 
   ! ================================================
 
+  !ag Enforce DONOR-WIDE, rather than per-link, discharge availability.
+  !ag Local-inertia already caps an individual reverse link to downstream
+  !ag storage, but several negative-flow tributaries can collectively
+  !ag withdraw more than their shared downstream donor has available.
+  !ag Correct the signed link flux before computing BOTH downstream inflow
+  !ag and hydraulic storage; no water is created by clipping storage to 0.
+  !ag This pilot path is one process, with full catchment-network MPI mapping.
+  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+     if(.not.use_network_mpi)then !ag
+        write(LIS_logunit,*) '[ERR] ModelE donor limiter requires network MPI routing option 1' !ag
+        call LIS_endrun() !ag
+     endif !ag
+     if(nseqall/=LIS_rc%glbnroutinggrid(n).or.LIS_npes/=1)then !ag
+        write(LIS_logunit,*) "[ERR] ModelE cross-rank enthalpy exchange not yet wired" !ag
+        call LIS_endrun() !ag
+     endif !ag
+     !ag Global hydrological reach IDs differ from local positions under
+     !ag some (even serial) catchment/vector decompositions. Translate
+     !ag the graph before delivering signed flows to the single ModelE call.
+     allocate(me_down_local(nseqall),me_out_local(nseqall), & !ag
+          me_global_to_local(nseqall)) !ag
+     me_global_to_local=0 !ag
+     do me_j=1,nseqall !ag
+        call HYMAP3_map_l2g_index(n,me_j,me_gid) !ag
+        if(me_gid<1.or.me_gid>nseqall)then !ag
+           write(LIS_logunit,*) '[ERR] ModelE pilot invalid local/global ID mapping' !ag
+           call LIS_endrun() !ag
+        endif !ag
+        if(me_global_to_local(me_gid)/=0)then !ag
+           write(LIS_logunit,*) '[ERR] ModelE pilot duplicate reach ID mapping' !ag
+           call LIS_endrun() !ag
+        endif !ag
+        me_global_to_local(me_gid)=me_j !ag
+     enddo !ag
+     do me_j=1,nseqall !ag
+        call HYMAP3_map_l2g_index(n,me_j,me_gid) !ag
+        me_out_local(me_j)=HYMAP3_routing_struc(n)%outlet_glb(me_gid) !ag
+        me_down_local(me_j)=0 !ag
+        if(me_out_local(me_j)==0)then !ag
+           me_dest_gid=HYMAP3_routing_struc(n)%next_glb(me_gid) !ag
+           if(me_dest_gid<1.or.me_dest_gid>nseqall)then !ag
+              write(LIS_logunit,*) '[ERR] ModelE pilot invalid downstream reach' !ag
+              call LIS_endrun() !ag
+           endif !ag
+           me_down_local(me_j)=me_global_to_local(me_dest_gid) !ag
+           if(me_down_local(me_j)==0.or.me_down_local(me_j)==me_j)then !ag
+              write(LIS_logunit,*) '[ERR] ModelE pilot incomplete routing network' !ag
+              call LIS_endrun() !ag
+           endif !ag
+        endif !ag
+     enddo !ag
+     allocate(me_before_qr(nseqall),me_before_qf(nseqall)) !ag
+     me_before_qr=rivout;me_before_qf=fldout !ag
+     call thermal_limit_donor_discharge(real(dt,dp),me_staged, & !ag
+          me_down_local,me_out_local,rivout,fldout, & !ag
+          me_limited_reaches,me_trimmed_m3,me_status,me_reason) !ag
+     if(me_status/=0)then !ag
+        write(LIS_logunit,*) '[ERR] ModelE hydraulic limiter: ',trim(me_reason) !ag
+        call LIS_endrun() !ag
+     endif !ag
+     if(me_limited_reaches>0)then !ag
+        do ic=1,nseqall !ag
+           if(rivout(ic)/=me_before_qr(ic))then !ag
+              if(me_before_qr(ic)/=0.) & !ag
+                   rivvel(ic)=rivvel(ic)*(rivout(ic)/me_before_qr(ic)) !ag
+              rivout_pre(ic)=rivout(ic) !ag Preserve momentum history.
+           endif !ag
+           if(fldout(ic)/=me_before_qf(ic))then !ag
+              if(me_before_qf(ic)/=0.) & !ag
+                   fldvel(ic)=fldvel(ic)*(fldout(ic)/me_before_qf(ic)) !ag
+              fldout_pre(ic)=fldout(ic) !ag
+           endif !ag
+        enddo !ag
+        call HYMAP3_network_accumulate_inflows(n,rivout,fldout,rivinf,fldinf) !ag
+        write(LIS_logunit,*) '[INFO] ModelE donor-limited hydraulic fluxes: ', & !ag
+             me_limited_reaches,' donor compartments, trimmed_m3=', & !ag
+             me_trimmed_m3 !ag
+     endif !ag
+  endif !ag
+
   !Update water storage in rivers and floodplains
   do ic=1,nseqall
      call HYMAP3_calc_stonxt(dt,rivout(ic),fldout(ic),rivinf(ic), &
           fldinf(ic),rivsto(ic),fldsto(ic))
   enddo
 
-  if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
      me_postflow(1,:)=real(rivsto,dp) !ag
      me_postflow(2,:)=real(fldsto,dp) !ag
   endif !ag
@@ -1051,30 +1147,45 @@ subroutine HYMAP3_model_core(n, m, it, mis, nseqall, nz, time, dt,  & !ag
           fldsto(ic))
   enddo
 
+  !ag Refresh water level, inundated fraction and total inundated area
+  !ag AFTER hydraulic storage/runoff updates, rather than feeding ModelE
+  !ag stale geometry computed before routing. The stage routine also
+  !ag repartitions river/flood volume: pass SCRATCH storage copies so this
+  !ag diagnostic refresh does not add a second untracked hydraulic transfer.
+  !ag Do not affect legacy HyMAP with ModelE disabled.
+  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+     do ic=1,nseqall !ag
+        if(outlet(ic)==mis)cycle !ag
+        me_geom_rivsto=rivsto(ic) !ag
+        me_geom_fldsto=fldsto(ic) !ag
+        call HYMAP3_calc_fldstg_lev(nz,grarea(ic),rivlen(ic),rivwth(ic), & !ag
+             rivstomax(ic),fldstomax(ic,:),fldhgt(ic,:),rivare(ic), & !ag
+             levhgt(ic),levstomax(ic),fldonlystomax(ic,:), & !ag
+             fldstoatlev(ic),elevtn(ic),me_geom_rivsto, & !ag
+             me_geom_fldsto,rivdph(ic),flddph(ic),flddph1(ic), & !ag
+             fldelv1(ic),fldwth(ic),fldfrc(ic),fldare(ic)) !ag
+     enddo !ag
+  endif !ag
+
   !ag Single ModelE timestep call: one invocation per hydraulic substep.
   !ag All thermal physics are encapsulated inside this module.
-  !ag Not operational until LIS forcing, Noah budgets, MPI ledger and
-  !ag native restart contexts are mapped; setup still fails closed.
-  if(HYMAP3_routing_struc(n)%modele_energy_option==1)then !ag
+  !ag Option 2: runnable warm-liquid one-way pilot, strict serial budget.
+  !ag Option 1: disabled until Noah-MP internal two-way budgets are correct.
+  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
      me_final(1,:)=real(rivsto,dp) !ag
      me_final(2,:)=real(fldsto,dp) !ag
      me_lateral=me_final-me_postflow !ag Record actual lateral changes
-     me_area_r=merge(real(rivare,dp),0._dp,rivsto>0.) !ag
+     me_area_r=real(rivare,dp) !ag Keep area when ice covers a hydraulically dry reach.
      me_area_f=merge(max(0._dp,real(fldare-rivare,dp)),0._dp,fldsto>0.) !ag
      if(.not.allocated(HYMAP3_routing_struc(n)%modele_ctx))then !ag
         write(LIS_logunit,*) "[ERR] ModelE ensemble context is not allocated" !ag
-        call LIS_endrun() !ag
-     endif !ag
-     if(nseqall/=LIS_rc%glbnroutinggrid(n).or.LIS_npes/=1)then !ag
-        write(LIS_logunit,*) "[ERR] ModelE cross-rank enthalpy exchange not yet wired" !ag
         call LIS_endrun() !ag
      endif !ag
      call HYMAP3_ModelE_step(HYMAP3_routing_struc(n)%modele_ctx(m), & !ag
           real(dt,dp),me_old,me_staged,me_final,me_lateral, & !ag
           me_area_r,me_area_f,real(rivdph,dp),real(flddph,dp), & !ag
           real(rivvel,dp),real(fldvel,dp),real(rivout,dp), & !ag
-          real(fldout,dp),HYMAP3_routing_struc(n)%next_glb, & !ag
-          HYMAP3_routing_struc(n)%outlet_glb, & !ag
+          real(fldout,dp),me_down_local,me_out_local, & !ag
           me_budget,me_status,me_reason) !ag
      if(me_status/=0)then !ag
         write(LIS_logunit,*) "[ERR] ModelE step failed: ",trim(me_reason) !ag
