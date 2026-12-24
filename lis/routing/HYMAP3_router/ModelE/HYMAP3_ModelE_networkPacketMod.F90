@@ -40,21 +40,47 @@ contains
     if(any(shape(packets)/=[4,2,nedge]))return
     if(size(donor)/=nedge.or.size(component)/=nedge)return
     why='invalid ModelE packet values'
-    if(.not.all(ieee_is_finite(volume)).or..not.all(ieee_is_finite(heat)).or. &
-         .not.all(ieee_is_finite(edge_m3)))return
-    if(any(volume<0._real64).or.any(heat<0._real64).or.any(edge_m3<0._real64))return
-    if(any(donor<1).or.any(donor>n).or.any(component<1).or.any(component>2))return
-    do i=1,n
-       do c=1,2
-          do l=1,2
-             if(volume(l,c,i)==0._real64)then
-                if(heat(l,c,i)/=0._real64)return
-             else
-                if(heat(l,c,i)>45._real64*RHOCP*volume(l,c,i))return
-             endif
-          enddo
-       enddo
-    enddo
+    !ag HYMAP3_PACKET_DIAG_V1: report first invalid state without changing rejection logic.
+    do i=1,n !ag
+       do c=1,2 !ag
+          do l=1,2 !ag
+             if(.not.ieee_is_finite(volume(l,c,i)).or. & !ag
+                  .not.ieee_is_finite(heat(l,c,i)))then !ag
+                call packet_diag('nonfinite state',i,c,l,volume(l,c,i),heat(l,c,i)) !ag
+                return !ag
+             endif !ag
+             if(volume(l,c,i)<0._real64.or.heat(l,c,i)<0._real64)then !ag
+                call packet_diag('negative volume/heat',i,c,l,volume(l,c,i),heat(l,c,i)) !ag
+                return !ag
+             endif !ag
+             if(volume(l,c,i)==0._real64)then !ag
+                if(heat(l,c,i)/=0._real64)then !ag
+                   call packet_diag('heat with zero volume',i,c,l,volume(l,c,i),heat(l,c,i)) !ag
+                   return !ag
+                endif !ag
+             else !ag
+                if(heat(l,c,i)>45._real64*RHOCP*volume(l,c,i))then !ag
+                   call packet_diag('temperature above 45C',i,c,l,volume(l,c,i),heat(l,c,i)) !ag
+                   return !ag
+                endif !ag
+             endif !ag
+          enddo !ag
+       enddo !ag
+    enddo !ag
+    do k=1,nedge !ag
+       if(.not.ieee_is_finite(edge_m3(k)))then !ag
+          call edge_diag('nonfinite edge',k,donor(k),component(k),edge_m3(k)) !ag
+          return !ag
+       endif !ag
+       if(edge_m3(k)<0._real64)then !ag
+          call edge_diag('negative edge',k,donor(k),component(k),edge_m3(k)) !ag
+          return !ag
+       endif !ag
+       if(donor(k)<1.or.donor(k)>n.or.component(k)<1.or.component(k)>2)then !ag
+          call edge_diag('invalid donor/component',k,donor(k),component(k),edge_m3(k)) !ag
+          return !ag
+       endif !ag
+    enddo !ag
     allocate(outgoing(2,n));outgoing=0._real64
     do k=1,nedge
        outgoing(component(k),donor(k))= &
@@ -78,6 +104,29 @@ contains
     enddo
     status=0;why='ok'
   end subroutine HYMAP3_ModelE_pack_donor_edges
+
+  !ag Diagnostic only: print first rejected donor state, without changing calculations.
+  subroutine packet_diag(reason,i,c,l,v,h) !ag
+    character(*),intent(in)::reason !ag
+    integer,intent(in)::i,c,l !ag
+    real(real64),intent(in)::v,h !ag
+    real(real64)::tc !ag
+    tc=0._real64 !ag
+    if(ieee_is_finite(v).and.ieee_is_finite(h))then !ag
+       if(v>0._real64)tc=h/(RHOCP*v) !ag
+    endif !ag
+    write(0,'(a,1x,a,3(a,i0),3(a,es24.15))') & !ag
+         'MODELE_PACKET_DIAG',trim(reason),' cell=',i,' compartment=',c, & !ag
+         ' layer=',l,' volume_m3=',v,' heat_j=',h,' implied_temp_C=',tc !ag
+  end subroutine packet_diag !ag
+  subroutine edge_diag(reason,k,d,c,v) !ag
+    character(*),intent(in)::reason !ag
+    integer,intent(in)::k,d,c !ag
+    real(real64),intent(in)::v !ag
+    write(0,'(a,1x,a,3(a,i0),a,es24.15)') & !ag
+         'MODELE_PACKET_DIAG',trim(reason),' edge=',k,' donor=',d, & !ag
+         ' compartment=',c,' edge_m3=',v !ag
+  end subroutine edge_diag !ag
 
   !ag Totals are conserved independently for water (m3) and heat (J).
   pure subroutine HYMAP3_ModelE_packet_totals(packets,volume_m3,heat_j)

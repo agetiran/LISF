@@ -5,6 +5,10 @@ module HYMAP3_thermal_kernel
   use, intrinsic :: iso_fortran_env, only: real64,real32 !ag
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use HYMAP_MODELE_LAKES_ADAPT, only: LKMIX
+  use HYMAP3_ModelE_crossRankLedgerMod, only: HYMAP3_ModelE_prepare_crossrank, & !ag
+       HYMAP3_ModelE_commit_crossrank !ag
+  use HYMAP3_ModelE_networkPacketMod, only: HYMAP3_ModelE_network_exchange_packets, & !ag
+       HYMAP3_ModelE_packet_totals !ag
   implicit none
   private
   integer,parameter,public :: dp=real64,RIVER=1,FLOOD=2
@@ -14,6 +18,13 @@ module HYMAP3_thermal_kernel
   real(dp),parameter :: CE=1.3e-3_dp,CH=1.3e-3_dp,CPA=1004._dp,ALBEDO=0.08_dp
   real(dp),parameter :: ZETA=0.35_dp,HCRIT=1._dp,UCRIT=0.15_dp,TOL=1.e-8_dp
   real(dp),parameter,public :: SHALLOW_IMPLICIT_DEPTH=0.10_dp !ag Thermal integration switch, not an area cutoff.
+  !ag Distributed hydraulic edge plan; all local indices and peer offsets.
+  type,public :: thermal_mpi_edges !ag
+     integer :: comm=0 !ag MPI communicator supplied by LIS.
+     integer,allocatable :: out_count(:),in_count(:),out_off(:),in_off(:) !ag
+     integer,allocatable :: out_src(:),in_dst(:) !ag
+     real(dp),allocatable :: out_qdt(:,:),in_qdt(:,:) !ag (compartment,edge) m3
+  end type thermal_mpi_edges !ag
   type,public :: thermal_state
      real(dp),allocatable :: volume(:,:,:),heat(:,:,:) ! (upper/deep,river/flood,cell); m3,J
      real(dp),allocatable :: evap_flux(:,:),latent_flux(:,:),mixed_depth(:,:) ! (river/flood,cell)
@@ -487,7 +498,7 @@ contains
   subroutine thermal_advance(st,dt,oldwater,newwater,lateral_m3,lateral_t, &
        evap_m3,area,depth,velocity,river_to_flood,donor,receiver,edge_comp, &
        edge_m3,boundary_t,met,budget,status,why,implicit_shallow,adaptive_evap_m3, & !ag
-       staging_roundoff_m3,skip_surface_flux) !ag
+       staging_roundoff_m3,skip_surface_flux,mpi_links) !ag
     type(thermal_state),intent(inout)::st
     real(dp),intent(in)::dt,oldwater(:,:),newwater(:,:),lateral_m3(:,:),lateral_t(:,:), &
          evap_m3(:,:),area(:,:),depth(:,:),velocity(:,:),river_to_flood(:), &
@@ -498,6 +509,7 @@ contains
     integer,intent(out)::status
     character(*),intent(out)::why
     logical,intent(in),optional::skip_surface_flux !ag Full inland physics handles it separately.
+    type(thermal_mpi_edges),intent(in),optional::mpi_links !ag
     logical,intent(in),optional::implicit_shallow !ag Opt-in only for new shallow pilot.
     real(dp),intent(out),optional::adaptive_evap_m3(:,:) !ag Actual integrated loss [m3].
     real(dp),intent(in),optional::staging_roundoff_m3(:,:) !ag Bounded native stage rounding [m3].
@@ -505,6 +517,11 @@ contains
     real(dp)::shallow_evap,shallow_atmo,shallow_latent,shallow_sensible !ag
     character(256)::shallow_why !ag
     real(dp),allocatable::outvol(:,:),packetv(:,:,:),packeth(:,:,:)
+    real(dp),allocatable::fwd_send(:,:,:),rev_send(:,:,:), & !ag
+         fwd_recv(:,:,:),rev_recv(:,:,:) !ag
+    real(dp)::mpe_v,mpe_h !ag
+    integer::mpi_status !ag
+    character(256)::mpi_why !ag
     real(dp)::v,h(2),vout(2),t,sw,ns,le,e,penetrate,diff,tot
     real(dp)::mass_scale,roundtol,fraction,heat_before !ag Precision-limited mass projection
     real(dp)::stage_delta,edge_net !ag Explicit stage-rounding and network diagnostics.
@@ -638,6 +655,50 @@ contains
           enddo !ag
        enddo !ag
     endif !ag
+    !ag Prepare all cross-rank parcels after local lateral inflow and
+    !ag hypsometry, BEFORE any simultaneous edge withdrawals. Signed
+    !ag reverse links withdraw from the downstream donor.
+    if(present(mpi_links))then !ag
+       allocate(fwd_send(4,2,size(mpi_links%out_src)), & !ag
+            rev_send(4,2,size(mpi_links%in_dst)), & !ag
+            fwd_recv(4,2,size(mpi_links%in_dst)), & !ag
+            rev_recv(4,2,size(mpi_links%out_src))) !ag
+       call HYMAP3_ModelE_prepare_crossrank(st%volume,st%heat, & !ag
+            mpi_links%out_src,mpi_links%in_dst, & !ag
+            mpi_links%out_qdt,mpi_links%in_qdt, & !ag
+            fwd_send,rev_send,mpi_status,mpi_why) !ag
+       if(mpi_status/=0)then !ag
+          why='MPI donor pack: '//trim(mpi_why);return !ag
+       endif !ag
+       !ag Check all outgoing edges together: local and MPI edges compete
+       !ag for the SAME donor water, not separate availability budgets.
+       outvol=0._dp !ag Reuse allocated donor-volume workspace.
+       do j=1,ne !ag
+          if(donor(j)>0)outvol(edge_comp(j),donor(j))= & !ag
+               outvol(edge_comp(j),donor(j))+edge_m3(j) !ag
+       enddo !ag
+       do j=1,size(mpi_links%out_src) !ag
+          i=mpi_links%out_src(j) !ag
+          do c=1,2 !ag
+             outvol(c,i)=outvol(c,i)+max(0._dp,mpi_links%out_qdt(c,j)) !ag
+          enddo !ag
+       enddo !ag
+       do j=1,size(mpi_links%in_dst) !ag
+          i=mpi_links%in_dst(j) !ag
+          do c=1,2 !ag
+             outvol(c,i)=outvol(c,i)+max(0._dp,-mpi_links%in_qdt(c,j)) !ag
+          enddo !ag
+       enddo !ag
+       do i=1,n !ag
+          do c=1,2 !ag
+             if(outvol(c,i)>sum(st%volume(:,c,i)) + & !ag
+                  8._dp*real(epsilon(1._real32),dp)*max(1._dp,outvol(c,i)))then !ag
+                why='combined local/MPI donor withdrawals exceed water';return !ag
+             endif !ag
+          enddo !ag
+       enddo !ag
+       outvol=0._dp !ag Reset before local edge withdrawals.
+    endif !ag
     !ag Simultaneous outgoing edge abstraction prevents edge-order artifacts.
     do j=1,ne
        if(donor(j)>0)outvol(edge_comp(j),donor(j))= &
@@ -672,6 +733,31 @@ contains
           budget%outlet_j=budget%outlet_j+sum(packeth(:,j,1))
        endif
     enddo
+    if(present(mpi_links))then !ag
+       call HYMAP3_ModelE_network_exchange_packets(mpi_links%comm, & !ag
+            mpi_links%out_count,mpi_links%out_off, & !ag
+            mpi_links%in_count,mpi_links%in_off, & !ag
+            fwd_send,rev_send,fwd_recv,rev_recv,mpi_status,mpi_why) !ag
+       if(mpi_status/=0)then !ag
+          why='MPI exchange: '//trim(mpi_why);return !ag
+       endif !ag
+       !ag Each rank treats MPI sends as outgoing boundary enthalpy, and
+       !ag MPI receives as incoming boundary enthalpy. Globally these cancel.
+       call HYMAP3_ModelE_packet_totals(fwd_send,mpe_v,mpe_h) !ag
+       budget%outlet_j=budget%outlet_j+mpe_h !ag
+       call HYMAP3_ModelE_packet_totals(rev_send,mpe_v,mpe_h) !ag
+       budget%outlet_j=budget%outlet_j+mpe_h !ag
+       call HYMAP3_ModelE_packet_totals(fwd_recv,mpe_v,mpe_h) !ag
+       budget%boundary_j=budget%boundary_j+mpe_h !ag
+       call HYMAP3_ModelE_packet_totals(rev_recv,mpe_v,mpe_h) !ag
+       budget%boundary_j=budget%boundary_j+mpe_h !ag
+       call HYMAP3_ModelE_commit_crossrank(st%volume,st%heat, & !ag
+            mpi_links%out_src,mpi_links%in_dst, & !ag
+            fwd_send,rev_send,fwd_recv,rev_recv,mpi_status,mpi_why) !ag
+       if(mpi_status/=0)then !ag
+          why='MPI packet commit: '//trim(mpi_why);return !ag
+       endif !ag
+    endif !ag
     !ag Verify actual HyMAP storage; NEVER invent missing mass/heat.
     do i=1,n
        do c=1,2

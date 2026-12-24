@@ -197,7 +197,7 @@ subroutine HYMAP3_routing_readrst
                    "BIFOUT_PRE")
            endif
         endif
-        if(HYMAP3_routing_struc(n)%modele_energy_option==2.and. & !ag
+        if(HYMAP3_routing_struc(n)%modele_energy_option>=2.and. & !ag
              HYMAP3_routing_struc(n)%modele_init_option==1) & !ag
              call HYMAP3_ModelE_read_native(n,ftn) !ag
 

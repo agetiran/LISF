@@ -7,7 +7,7 @@ module HYMAP3_ModelE_restartContractMod !ag
   use HYMAP3_thermal_kernel, only: thermal_state,RHO,CP,MISSING,dp !ag
   implicit none !ag
   private !ag
-  integer,parameter,public :: MODELE_RESTART_FIELDS=22,MODELE_RESTART_VERSION=2 !ag
+  integer,parameter,public :: MODELE_RESTART_FIELDS=24,MODELE_RESTART_VERSION=3 !ag !ag
   real(real64),parameter :: LF=3.34e5_real64 !ag
   public :: HYMAP3_ModelE_pack_context,HYMAP3_ModelE_restore_context !ag
   public :: HYMAP3_ModelE_pack_local,HYMAP3_ModelE_assemble_global !ag
@@ -51,6 +51,11 @@ contains !ag
     values(17:18,:)=ctx%water%bed_heat !ag
     values(19:20,:)=ctx%water%bed_capacity !ag
     values(21:22,:)=ctx%water%last_wet_area !ag
+    values(23:24,:)=0._real64 !ag
+    if(allocated(ctx%qheat_reservoir_j))then !ag
+       if(any(shape(ctx%qheat_reservoir_j)/=[2,n]))return !ag
+       values(23:24,:)=ctx%qheat_reservoir_j !ag
+    endif !ag
     call valid_values(values,status,why) !ag
   end subroutine HYMAP3_ModelE_pack_local !ag
 
@@ -64,6 +69,7 @@ contains !ag
     if(.not.all(ieee_is_finite(v)))return !ag
     if(any(v(1:4,:)<0._real64).or.any(v(5:8,:)<0._real64))return !ag
     if(any(v(9:12,:)<0._real64).or.any(v(19:22,:)<0._real64))return !ag
+    if(any(v(23:24,:)<0._real64))return !ag
     do i=1,size(v,2) !ag
        do k=1,4 !ag
           if(v(k,i)==0._real64.and.v(k+4,i)/=0._real64)return !ag
@@ -176,6 +182,11 @@ contains !ag
        enddo !ag
     enddo !ag
     ctx%water=st;ctx%steps=step_counter;ctx%restart_loaded=.true. !ag
+    if(allocated(ctx%qheat_reservoir_j))deallocate(ctx%qheat_reservoir_j) !ag
+    allocate(ctx%qheat_reservoir_j(2,n)) !ag
+    do i=1,n !ag
+       ctx%qheat_reservoir_j(:,i)=global(23:24,gid(i)) !ag
+    enddo !ag
     status=0;why='ok' !ag
   end subroutine HYMAP3_ModelE_restore_context !ag
 end module HYMAP3_ModelE_restartContractMod !ag

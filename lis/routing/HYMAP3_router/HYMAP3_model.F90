@@ -260,7 +260,7 @@ subroutine HYMAP3_model(n, m, mis, nx, ny, yr, mo, da, hr, mn, ss, & !ag
   fldout=0.
   fldvel=0.
   evpout=0.
-  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+  if(HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
      allocate(me_evap_m3(nseqall),me_wet_m2s(nseqall)) !ag
      me_evap_m3=0.;me_wet_m2s=0. !ag
   endif !ag
@@ -295,7 +295,7 @@ subroutine HYMAP3_model(n, m, mis, nx, ny, yr, mo, da, hr, mn, ss, & !ag
         rivvel(ic)=rivvel(ic)+rivvel0(ic)/real(maxi)
         fldout(ic)=fldout(ic)+fldout0(ic)/real(maxi)
         fldvel(ic)=fldvel(ic)+fldvel0(ic)/real(maxi)
-        if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+        if(HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
            !ag ModelE returns physical evaporation volume [m3/substep].
            me_evap_m3(ic)=me_evap_m3(ic)+evpout0(ic) !ag
            me_wet_m2s(ic)=me_wet_m2s(ic)+ & !ag
@@ -305,7 +305,7 @@ subroutine HYMAP3_model(n, m, mis, nx, ny, yr, mo, da, hr, mn, ss, & !ag
         endif !ag
      enddo
   enddo
-  if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+  if(HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
      where(me_wet_m2s>0.) !ag
         evpout=1000.*me_evap_m3/max(1.e-30,me_wet_m2s) !ag
      elsewhere !ag

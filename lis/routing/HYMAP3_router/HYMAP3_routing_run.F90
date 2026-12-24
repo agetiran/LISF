@@ -41,6 +41,9 @@ subroutine HYMAP3_routing_run(n)
   use HYMAP3_evapMod
   use HYMAP3_initMod
   use HYMAP3_routingMod
+  use, intrinsic :: iso_fortran_env, only: real64 !ag
+  use HYMAP3_ModelE_returnExchangeMod, only: HYMAP3_ModelE_withdraw_floodwater !ag
+  use HYMAP3_ModelE_soilInterfaceMod, only: HYMAP3_ModelE_exchange_bed_soil !ag
   use HYMAP3_ModelE_LISforcingMod, only: HYMAP3_ModelE_map_LIS_forcing !ag
   use HYMAP3_vectorHistoryMod, only: HYMAP3_vector_diagnose
   use LIS_constantsMod
@@ -69,6 +72,18 @@ subroutine HYMAP3_routing_run(n)
   type(ESMF_Field)      :: fldfrc_field
   real,   pointer       :: surface_runoff_t(:)
   real,   pointer       :: baseflow_t(:)
+  type(ESMF_Field) :: qs_energy_field,qsb_energy_field !ag
+  real,pointer :: qs_energy_t(:),qsb_energy_t(:) !ag
+  type(ESMF_Field) :: me_soilt_field,me_soilc_field,me_soilp_field, & !ag
+       me_retdepth_field,me_retheat_field,me_bedsoil_field !ag
+  real,pointer :: me_soilt_ptr(:),me_soilc_ptr(:),me_soilp_ptr(:), & !ag
+       me_retdepth_ptr(:),me_retheat_ptr(:),me_bedsoil_ptr(:) !ag
+  real,allocatable :: me_soilt_vec(:),me_soilc_vec(:),me_soilp_vec(:), & !ag
+       me_retdepth_vec(:),me_retheat_vec(:),me_soilheat_vec(:) !ag
+  real(real64),allocatable :: me_rdepth(:),me_rheat(:),me_sheat(:) !ag
+  real(real64),allocatable :: me_rweta(:),me_fweta(:) !ag
+  integer :: me_exchange_status !ag
+  character(256) :: me_exchange_why !ag
   real,   allocatable   :: surface_runoff(:)
   real,   allocatable   :: baseflow(:)
   real,   allocatable   :: tmpr(:,:),tmpb(:,:)
@@ -329,6 +344,11 @@ subroutine HYMAP3_routing_run(n)
 
      endif
 
+     if(HYMAP3_routing_struc(n)%useens==1.and. & !ag
+          HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
+        write(LIS_logunit,*) '[ERR] ModelE Qs/Qsb energy needs single ensemble' !ag
+        call LIS_endrun() !ag
+     endif !ag
      if(HYMAP3_routing_struc(n)%useens.eq.1) then !ensemble mode
 
         !import surface runoff and baseflow
@@ -392,7 +412,7 @@ subroutine HYMAP3_routing_run(n)
 
            !ag Populate real LIS meteorology once per routing alarm;
            !ag all ModelE thermal physics remains a SINGLE core substep call.
-           if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+           if(HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
               call HYMAP3_ModelE_map_LIS_forcing(n,m, & !ag
                    HYMAP3_routing_struc(n)%modele_ctx(m)%met, & !ag
                    me_forc_status,me_forc_reason) !ag
@@ -594,6 +614,27 @@ subroutine HYMAP3_routing_run(n)
            call LIS_verify(status, &
                 "ESMF_FieldGet failed for Subsurface Runoff")
 
+           !ag Import ModelE Qs/Qsb enthalpy before the identical runoff
+           !ag tile->grid->reach spatial mapping. Values are J m-2 s-1.
+           if(HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
+              if(.not.allocated(HYMAP3_routing_struc(n)%modele_qs_heat)) & !ag
+                   allocate(HYMAP3_routing_struc(n)%modele_qs_heat( & !ag
+                   HYMAP3_routing_struc(n)%nseqall,1), & !ag
+                   HYMAP3_routing_struc(n)%modele_qsb_heat( & !ag
+                   HYMAP3_routing_struc(n)%nseqall,1)) !ag
+              call ESMF_StateGet(LIS_runoff_state(n),'Surface Runoff Enthalpy', & !ag
+                   qs_energy_field,rc=status) !ag
+              call LIS_verify(status,'ModelE Qs enthalpy missing') !ag
+              call ESMF_StateGet(LIS_runoff_state(n),'Subsurface Runoff Enthalpy', & !ag
+                   qsb_energy_field,rc=status) !ag
+              call LIS_verify(status,'ModelE Qsb enthalpy missing') !ag
+              call ESMF_FieldGet(qs_energy_field,localDE=0, & !ag
+                   farrayPtr=qs_energy_t,rc=status) !ag
+              call LIS_verify(status,'ModelE Qs enthalpy pointer') !ag
+              call ESMF_FieldGet(qsb_energy_field,localDE=0, & !ag
+                   farrayPtr=qsb_energy_t,rc=status) !ag
+              call LIS_verify(status,'ModelE Qsb enthalpy pointer') !ag
+           endif !ag
            !temporary solution
            call LIS_tile2grid(n,tmpr,surface_runoff_t)
            call LIS_tile2grid(n,tmpb,baseflow_t)
@@ -617,6 +658,28 @@ subroutine HYMAP3_routing_run(n)
                    HYMAP3_routing_struc(n)%seqx,&
                    HYMAP3_routing_struc(n)%seqy,tmpb,baseflow)
            endif
+           if(HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
+              call LIS_tile2grid(n,tmpr,qs_energy_t) !ag
+              call LIS_tile2grid(n,tmpb,qsb_energy_t) !ag
+              if(.not.HYMAP3_routing_struc(n)%catchment_active) & !ag
+                   call HYMAP3_catchment_transfer_runoff(n,1,tmpr,tmpb) !ag
+              if(HYMAP3_routing_struc(n)%vecflag==1)then !ag
+                 call HYMAP3_vector_transfer_runoff(n,tmpr,tmpb, & !ag
+                      HYMAP3_routing_struc(n)%modele_qs_heat(:,1), & !ag
+                      HYMAP3_routing_struc(n)%modele_qsb_heat(:,1)) !ag
+              else !ag
+                 call HYMAP3_grid2vector_dispatch(n,LIS_rc%lnc(n), & !ag
+                      LIS_rc%lnr(n),1,HYMAP3_routing_struc(n)%nseqall, & !ag
+                      HYMAP3_routing_struc(n)%imis,HYMAP3_routing_struc(n)%seqx, & !ag
+                      HYMAP3_routing_struc(n)%seqy,tmpr, & !ag
+                      HYMAP3_routing_struc(n)%modele_qs_heat(:,1)) !ag
+                 call HYMAP3_grid2vector_dispatch(n,LIS_rc%lnc(n), & !ag
+                      LIS_rc%lnr(n),1,HYMAP3_routing_struc(n)%nseqall, & !ag
+                      HYMAP3_routing_struc(n)%imis,HYMAP3_routing_struc(n)%seqx, & !ag
+                      HYMAP3_routing_struc(n)%seqy,tmpb, & !ag
+                      HYMAP3_routing_struc(n)%modele_qsb_heat(:,1)) !ag
+              endif !ag
+           endif !ag
         else
 
            call readrunoffdata(trim(LIS_rc%runoffdatasource)//char(0),&
@@ -654,11 +717,24 @@ subroutine HYMAP3_routing_run(n)
               surface_runoff=surface_runoff*HYMAP3_routing_struc(n)%rbias_ratio
               baseflow=baseflow*HYMAP3_routing_struc(n)%rbias_ratio
            end where
+
+           if(HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
+              where(HYMAP3_routing_struc(n)%rbias_ratio/= & !ag
+                   HYMAP3_routing_struc(n)%imis.and. & !ag
+                   surface_runoff/=HYMAP3_routing_struc(n)%imis) !ag
+                 HYMAP3_routing_struc(n)%modele_qs_heat(:,1)= & !ag
+                      HYMAP3_routing_struc(n)%modele_qs_heat(:,1)* & !ag
+                      HYMAP3_routing_struc(n)%rbias_ratio !ag
+                 HYMAP3_routing_struc(n)%modele_qsb_heat(:,1)= & !ag
+                      HYMAP3_routing_struc(n)%modele_qsb_heat(:,1)* & !ag
+                      HYMAP3_routing_struc(n)%rbias_ratio !ag
+              endwhere !ag
+           endif !ag
         endif
 
         !ag Populate real LIS meteorology once per routing alarm;
         !ag all ModelE thermal physics remains a SINGLE core substep call.
-        if(HYMAP3_routing_struc(n)%modele_energy_option==2)then !ag
+         if(HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
            call HYMAP3_ModelE_map_LIS_forcing(n,1, & !ag
                 HYMAP3_routing_struc(n)%modele_ctx(1)%met, & !ag
                 me_forc_status,me_forc_reason) !ag
@@ -667,6 +743,50 @@ subroutine HYMAP3_routing_run(n)
                    trim(me_forc_reason) !ag
               call LIS_endrun() !ag
            endif !ag
+        endif !ag
+
+        if(HYMAP3_routing_struc(n)%modele_energy_option==3)then !ag
+           !ag Every processor maps its own Noah upper-soil properties to
+           !ag the same HYMAP local reach IDs used by hydraulic forcing.
+           allocate(me_soilt_vec(HYMAP3_routing_struc(n)%nseqall), & !ag
+                me_soilc_vec(HYMAP3_routing_struc(n)%nseqall), & !ag
+                me_soilp_vec(HYMAP3_routing_struc(n)%nseqall), & !ag
+                me_retdepth_vec(HYMAP3_routing_struc(n)%nseqall), & !ag
+                me_retheat_vec(HYMAP3_routing_struc(n)%nseqall), & !ag
+                me_soilheat_vec(HYMAP3_routing_struc(n)%nseqall)) !ag
+           call ESMF_StateGet(LIS_runoff_state(n),'ModelE Soil Temperature', & !ag
+                me_soilt_field,rc=status) !ag
+           call LIS_verify(status,'ModelE Noah soil temperature absent') !ag
+           call ESMF_FieldGet(me_soilt_field,localDE=0, & !ag
+                farrayPtr=me_soilt_ptr,rc=status) !ag
+           call LIS_verify(status,'ModelE Noah soil temperature data') !ag
+           call LIS_tile2grid(n,tmpr,me_soilt_ptr) !ag
+           call HYMAP3_grid2vector_dispatch(n,LIS_rc%lnc(n),LIS_rc%lnr(n),1, & !ag
+                HYMAP3_routing_struc(n)%nseqall,HYMAP3_routing_struc(n)%imis, & !ag
+                HYMAP3_routing_struc(n)%seqx,HYMAP3_routing_struc(n)%seqy, & !ag
+                tmpr,me_soilt_vec) !ag
+           call ESMF_StateGet(LIS_runoff_state(n),'ModelE Soil Heat Capacity', & !ag
+                me_soilc_field,rc=status) !ag
+           call LIS_verify(status,'ModelE Noah soil capacity absent') !ag
+           call ESMF_FieldGet(me_soilc_field,localDE=0, & !ag
+                farrayPtr=me_soilc_ptr,rc=status) !ag
+           call LIS_verify(status,'ModelE Noah soil capacity data') !ag
+           call LIS_tile2grid(n,tmpr,me_soilc_ptr) !ag
+           call HYMAP3_grid2vector_dispatch(n,LIS_rc%lnc(n),LIS_rc%lnr(n),1, & !ag
+                HYMAP3_routing_struc(n)%nseqall,HYMAP3_routing_struc(n)%imis, & !ag
+                HYMAP3_routing_struc(n)%seqx,HYMAP3_routing_struc(n)%seqy, & !ag
+                tmpr,me_soilc_vec) !ag
+           call ESMF_StateGet(LIS_runoff_state(n),'ModelE Soil Available Pores', & !ag
+                me_soilp_field,rc=status) !ag
+           call LIS_verify(status,'ModelE Noah pore capacity absent') !ag
+           call ESMF_FieldGet(me_soilp_field,localDE=0, & !ag
+                farrayPtr=me_soilp_ptr,rc=status) !ag
+           call LIS_verify(status,'ModelE Noah pore capacity data') !ag
+           call LIS_tile2grid(n,tmpr,me_soilp_ptr) !ag
+           call HYMAP3_grid2vector_dispatch(n,LIS_rc%lnc(n),LIS_rc%lnr(n),1, & !ag
+                HYMAP3_routing_struc(n)%nseqall,HYMAP3_routing_struc(n)%imis, & !ag
+                HYMAP3_routing_struc(n)%seqx,HYMAP3_routing_struc(n)%seqy, & !ag
+                tmpr,me_soilp_vec) !ag
         endif !ag
         call HYMAP3_model(n,1,real(HYMAP3_routing_struc(n)%imis),& !ag
              LIS_rc%lnc(n),&
@@ -754,6 +874,54 @@ subroutine HYMAP3_routing_run(n)
              HYMAP3_routing_struc(n)%levstomax,&
              HYMAP3_routing_struc(n)%fldonlystomax(:,:,1),&
              HYMAP3_routing_struc(n)%fldstoatlev(:,1))
+        if(HYMAP3_routing_struc(n)%modele_energy_option==3)then !ag
+           !ag The ONLY two-way water removal is liquid seepage from actual
+           !ag flood storage. Zero-area or frozen soil: exchange exactly zero.
+           allocate(me_rdepth(HYMAP3_routing_struc(n)%nseqall), & !ag
+                me_rheat(HYMAP3_routing_struc(n)%nseqall), & !ag
+                me_sheat(HYMAP3_routing_struc(n)%nseqall), & !ag
+                me_rweta(HYMAP3_routing_struc(n)%nseqall), & !ag
+                me_fweta(HYMAP3_routing_struc(n)%nseqall)) !ag
+           me_rweta=real(HYMAP3_routing_struc(n)%rivare(:,1),real64) !ag
+           me_fweta=max(0._real64, & !ag
+                real(HYMAP3_routing_struc(n)%fldare(:,1),real64)-me_rweta) !ag
+           call HYMAP3_ModelE_exchange_bed_soil( & !ag
+                real(HYMAP3_routing_struc(n)%dt,real64), & !ag
+                real(HYMAP3_routing_struc(n)%modele_bedsoil_g,real64), & !ag
+                real(HYMAP3_routing_struc(n)%grarea,real64), & !ag
+                me_rweta,me_fweta,real(me_soilt_vec,real64), & !ag
+                real(me_soilc_vec,real64), & !ag
+                HYMAP3_routing_struc(n)%modele_ctx(1)%water%bed_heat, & !ag
+                HYMAP3_routing_struc(n)%modele_ctx(1)%water%bed_capacity, & !ag
+                me_sheat,me_exchange_status,me_exchange_why) !ag
+           if(me_exchange_status/=0)then !ag
+              write(LIS_logunit,*) '[ERR] ModelE bed-to-soil exchange: ', & !ag
+                   trim(me_exchange_why) !ag
+              call LIS_endrun() !ag
+           endif !ag
+           call HYMAP3_ModelE_withdraw_floodwater( & !ag
+                real(HYMAP3_routing_struc(n)%dt,real64), & !ag
+                real(HYMAP3_routing_struc(n)%modele_infiltration_mps,real64), & !ag
+                real(HYMAP3_routing_struc(n)%grarea,real64),me_fweta, & !ag
+                HYMAP3_routing_struc(n)%fldsto(:,1), & !ag
+                HYMAP3_routing_struc(n)%modele_ctx(1)%water%volume(:,2,:), & !ag
+                HYMAP3_routing_struc(n)%modele_ctx(1)%water%heat(:,2,:), & !ag
+                me_rdepth,me_rheat,me_exchange_status,me_exchange_why, & !ag
+                available_depth=real(me_soilp_vec,real64)) !ag
+           if(me_exchange_status/=0)then !ag
+              write(LIS_logunit,*) '[ERR] ModelE return-water exchange: ', & !ag
+                   trim(me_exchange_why) !ag
+              call LIS_endrun() !ag
+           endif !ag
+           me_retdepth_vec=real(me_rdepth) !ag
+           me_retheat_vec=real(me_rheat) !ag
+           me_soilheat_vec=real(me_sheat) !ag
+           HYMAP3_routing_struc(n)%surfws(:,1)=1000.* & !ag
+                (HYMAP3_routing_struc(n)%rivsto(:,1)+ & !ag
+                 HYMAP3_routing_struc(n)%fldsto(:,1))/ & !ag
+                 HYMAP3_routing_struc(n)%grarea !ag
+        endif !ag
+
 
         rnfsto_mm(:,1)=1000*HYMAP3_routing_struc(n)%rnfsto(:,1)/&
              HYMAP3_routing_struc(n)%grarea
@@ -842,9 +1010,13 @@ subroutine HYMAP3_routing_run(n)
 
            ! convert from m3 to m
            do i=1,HYMAP3_routing_struc(n)%nseqall
+               if(HYMAP3_routing_struc(n)%modele_energy_option==3)then !ag
+                  HYMAP3_routing_struc(n)%rivstotmp(i,:)=0. !ag
+               else !ag
               HYMAP3_routing_struc(n)%rivstotmp(i,:) = &
                    HYMAP3_routing_struc(n)%rivsto(i,:) / &
                    HYMAP3_routing_struc(n)%grarea(i)
+               endif !ag
            enddo
 
            call HYMAP3_vector2grid_dispatch(n,LIS_rc%lnc(n),LIS_rc%lnr(n),1,&
@@ -868,9 +1040,13 @@ subroutine HYMAP3_routing_run(n)
 
            ! convert from m3 to m
            do i=1,HYMAP3_routing_struc(n)%nseqall
+               if(HYMAP3_routing_struc(n)%modele_energy_option==3)then !ag
+                  HYMAP3_routing_struc(n)%fldstotmp(i,:)=me_retdepth_vec(i) !ag
+               else !ag
               HYMAP3_routing_struc(n)%fldstotmp(i,:) = &
                    HYMAP3_routing_struc(n)%fldsto(i,:) / &
                    HYMAP3_routing_struc(n)%grarea(i)
+               endif !ag
            enddo
 
            call HYMAP3_vector2grid_dispatch(n,LIS_rc%lnc(n),LIS_rc%lnr(n),1,&
@@ -903,6 +1079,11 @@ subroutine HYMAP3_routing_run(n)
 
            call LIS_grid2tile(n,tmp_nensem(:,:,1),fldfrctmp1_lvec)
 
+           if(HYMAP3_routing_struc(n)%modele_energy_option==3)then !ag
+              !ag Noah legacy QINSUR path is disabled; soil is modified by
+              !ag noahmp401_getsws_hymap2 through bounded pore filling.
+              fldfrctmp_lvec=0. !ag
+           else !ag
            do t=1,LIS_rc%ntiles(n)
               if(fldfrctmp1_lvec(t) >= &
                    HYMAP3_routing_struc(n)%fldfrc2waycpl) then
@@ -911,6 +1092,39 @@ subroutine HYMAP3_routing_run(n)
                  fldfrctmp_lvec(t)=0.
               endif
            enddo
+           endif !ag
+           if(HYMAP3_routing_struc(n)%modele_energy_option==3)then !ag
+              !ag Reuse the same restored LIS grid/tiles as hydraulic feedback.
+              call ESMF_StateGet(LIS_runoff_state(n),'ModelE Return Depth', & !ag
+                   me_retdepth_field,rc=status) !ag
+              call LIS_verify(status,'ModelE return-depth ESMF field') !ag
+              call ESMF_FieldGet(me_retdepth_field,localDE=0, & !ag
+                   farrayPtr=me_retdepth_ptr,rc=status) !ag
+              call LIS_verify(status,'ModelE return-depth ESMF data') !ag
+              me_retdepth_ptr=fldstotmp_lvec !ag
+              call ESMF_StateGet(LIS_runoff_state(n),'ModelE Return Heat', & !ag
+                   me_retheat_field,rc=status) !ag
+              call LIS_verify(status,'ModelE return-heat ESMF field') !ag
+              call ESMF_FieldGet(me_retheat_field,localDE=0, & !ag
+                   farrayPtr=me_retheat_ptr,rc=status) !ag
+              call LIS_verify(status,'ModelE return-heat ESMF data') !ag
+              call HYMAP3_vector2grid_dispatch(n,LIS_rc%lnc(n),LIS_rc%lnr(n),1, & !ag
+                   HYMAP3_routing_struc(n)%nseqall,HYMAP3_routing_struc(n)%imis, & !ag
+                   HYMAP3_routing_struc(n)%seqx,HYMAP3_routing_struc(n)%seqy, & !ag
+                   tmp_nensem(:,:,1),me_retheat_vec) !ag
+              call LIS_grid2tile(n,tmp_nensem(:,:,1),me_retheat_ptr) !ag
+              call ESMF_StateGet(LIS_runoff_state(n),'ModelE Bed Soil Heat', & !ag
+                   me_bedsoil_field,rc=status) !ag
+              call LIS_verify(status,'ModelE bed soil ESMF field') !ag
+              call ESMF_FieldGet(me_bedsoil_field,localDE=0, & !ag
+                   farrayPtr=me_bedsoil_ptr,rc=status) !ag
+              call LIS_verify(status,'ModelE bed soil ESMF data') !ag
+              call HYMAP3_vector2grid_dispatch(n,LIS_rc%lnc(n),LIS_rc%lnr(n),1, & !ag
+                   HYMAP3_routing_struc(n)%nseqall,HYMAP3_routing_struc(n)%imis, & !ag
+                   HYMAP3_routing_struc(n)%seqx,HYMAP3_routing_struc(n)%seqy, & !ag
+                   tmp_nensem(:,:,1),me_soilheat_vec) !ag
+              call LIS_grid2tile(n,tmp_nensem(:,:,1),me_bedsoil_ptr) !ag
+           endif !ag
            deallocate(tmp_nensem)
         endif
      endif
@@ -981,6 +1195,11 @@ subroutine HYMAP3_routing_run(n)
              direction="-")
      enddo
 
+     if(HYMAP3_routing_struc(n)%modele_energy_option==3)then !ag
+        deallocate(me_soilt_vec,me_soilc_vec,me_soilp_vec, & !ag
+             me_retdepth_vec,me_retheat_vec,me_soilheat_vec, & !ag
+             me_rdepth,me_rheat,me_sheat,me_rweta,me_fweta) !ag
+     endif !ag
      deallocate(rivsto_lvec)
      deallocate(rivdph_lvec)
      deallocate(rivvel_lvec)

@@ -7,7 +7,7 @@ module HYMAP3_ModelE_substepMod
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use HYMAP3_thermal_kernel, only: dp,RHO,CP,RIVER,FLOOD, &
        thermal_state,thermal_meteorology,energy_budget,thermal_init, &
-       thermal_valid_met,thermal_predict_evaporation,thermal_advance
+       thermal_valid_met,thermal_predict_evaporation,thermal_advance,thermal_mpi_edges
   use HYMAP3_ModelE_fullPhysicsMod, only: HYMAP3_ModelE_full_step !ag
   use HYMAP3_thermal_hydraulic_exchange, only: &
        thermal_extract_hypsometric_exchange,thermal_make_advection_edges
@@ -24,13 +24,14 @@ module HYMAP3_ModelE_substepMod
      real(dp) :: configured_initial_temp_c=-999._dp !ag User-specified cold start.
      real(dp) :: configured_lateral_temp_c=-999._dp !ag User-specified inflow.
      real(dp),allocatable :: history_sum(:,:),history_duration(:,:) !ag(23Dec2026)
+     real(dp),allocatable :: qheat_reservoir_j(:,:) !ag (Qs,Qsb,nreach), J.
      integer :: steps=0
   end type
 contains
   subroutine HYMAP3_ModelE_step(ctx,dt,initial_water,staged_water, &
        final_water,lateral_m3,river_area,flood_area,river_depth,flood_depth, &
        river_velocity,flood_velocity,river_discharge,flood_discharge, &
-       downstream,outlet,budget,status,why)
+       downstream,outlet,budget,status,why,mpi_links,lateral_heat_j)
     type(HYMAP3_ModelE_context),intent(inout)::ctx
     real(dp),intent(in)::dt,initial_water(:,:),staged_water(:,:), &
          lateral_m3(:,:),river_area(:),flood_area(:), &
@@ -38,13 +39,16 @@ contains
          flood_velocity(:),river_discharge(:),flood_discharge(:)
     real(dp),intent(inout)::final_water(:,:) !ag Applied evaporation returned here only on success.
     integer,intent(in)::downstream(:),outlet(:)
+    type(thermal_mpi_edges),intent(in),optional::mpi_links !ag
+    real(dp),intent(in),optional::lateral_heat_j(:,:) !ag
     type(energy_budget),intent(out)::budget
     integer,intent(out)::status
     character(*),intent(out)::why
     type(thermal_state)::candidate
     real(dp),allocatable::areas(:,:),depth(:,:),velocity(:,:),afterevap(:,:), &
          waterloss(:,:),implicit_evap(:,:),eflux(:,:),latent(:,:),exchange(:),edge_volume(:), & !ag
-         boundary_t(:),stage_roundoff(:,:) !ag
+         boundary_t(:),stage_roundoff(:,:),qlocal_r(:),qlocal_f(:), & !ag
+         lateral_temperature(:,:) !ag
     integer,allocatable::donor(:),receiver(:),comp(:)
     integer::i,n,ne,rc,c,k,kind
     real(dp)::tol,vold,vnew,fac,phase_initial,phase_final, & !ag
@@ -67,7 +71,7 @@ contains
     if(.not.thermal_valid_met(ctx%met,n))then
        why='LIS meteorology has not been mapped to ModelE reaches';return
     endif
-    if(.not.allocated(ctx%lateral_temp_c))then !ag
+    if(.not.allocated(ctx%lateral_temp_c).and..not.present(lateral_heat_j))then !ag
        if(ctx%configured_lateral_temp_c<0._dp.or. & !ag
             ctx%configured_lateral_temp_c>45._dp)then !ag
           why='ModelE lateral enthalpy not supplied or configured';return !ag
@@ -75,9 +79,37 @@ contains
        allocate(ctx%lateral_temp_c(2,n)) !ag
        ctx%lateral_temp_c=ctx%configured_lateral_temp_c !ag
     endif !ag
-    if(any(shape(ctx%lateral_temp_c)/=[2,n]))then
-       why='invalid mapped runoff temperature dimensions';return
-    endif
+    allocate(lateral_temperature(2,n));lateral_temperature=0._dp !ag
+    if(allocated(ctx%lateral_temp_c))then !ag
+       if(any(shape(ctx%lateral_temp_c)/=[2,n]))then !ag
+          why='invalid mapped runoff temperature dimensions';return !ag
+       endif !ag
+       lateral_temperature=ctx%lateral_temp_c !ag
+    endif !ag
+    if(present(lateral_heat_j))then !ag
+       if(any(shape(lateral_heat_j)/=[2,n]))then !ag
+          why='invalid Qs/Qsb lateral enthalpy shape';return !ag
+       endif !ag
+       if(.not.all(ieee_is_finite(lateral_heat_j)))then !ag
+          why='nonfinite runoff enthalpy';return !ag
+       endif !ag
+       do i=1,n !ag
+          do c=1,2 !ag
+             if(lateral_m3(c,i)<=0._dp)then !ag
+                if(abs(lateral_heat_j(c,i))>1.e-8_dp)then !ag
+                   why='runoff energy without matching positive water';return !ag
+                endif !ag
+             else !ag
+                lateral_temperature(c,i)=lateral_heat_j(c,i)/ & !ag
+                     (RHO*CP*lateral_m3(c,i)) !ag
+                if(lateral_temperature(c,i)<0._dp.or. & !ag
+                     lateral_temperature(c,i)>45._dp)then !ag
+                   why='invalid source runoff enthalpy temperature';return !ag
+                endif !ag
+             endif !ag
+          enddo !ag
+       enddo !ag
+    endif !ag
     allocate(areas(2,n),depth(2,n),velocity(2,n))
     areas(1,:)=river_area;areas(2,:)=flood_area
     depth(1,:)=river_depth;depth(2,:)=flood_depth
@@ -135,8 +167,18 @@ contains
        why='HyMAP hypsometric reclassification did not conserve volume';return
     endif
     !ag Full signed network flux, including reverse flow, for this substep.
-    call thermal_make_advection_edges(downstream,outlet,river_discharge, &
-         flood_discharge,dt,donor,receiver,comp,edge_volume,rc)
+    allocate(qlocal_r(n),qlocal_f(n)) !ag
+    qlocal_r=river_discharge;qlocal_f=flood_discharge !ag
+    if(present(mpi_links))then !ag
+       !ag Remote edges are handled by exact two-layer MPI packets, not
+       !ag by zero-temperature synthetic external water boundaries.
+       do i=1,size(mpi_links%out_src) !ag
+          qlocal_r(mpi_links%out_src(i))=0._dp !ag
+          qlocal_f(mpi_links%out_src(i))=0._dp !ag
+       enddo !ag
+    endif !ag
+    call thermal_make_advection_edges(downstream,outlet,qlocal_r, &
+         qlocal_f,dt,donor,receiver,comp,edge_volume,rc)
     if(rc/=0)then
        why='cannot translate HyMAP signed discharge to heat-advection edges';return
     endif
@@ -168,9 +210,10 @@ contains
          afterevap(2,n),phase_water_delta(2,n)) !ag
     waterloss=0._dp;afterevap=final_water !ag
     call thermal_advance(candidate,dt,initial_water,afterevap,lateral_m3, & !ag
-         ctx%lateral_temp_c,waterloss,areas,depth,velocity,exchange, & !ag
+         lateral_temperature,waterloss,areas,depth,velocity,exchange, & !ag
          donor,receiver,comp,edge_volume,boundary_t,ctx%met,budget,rc,why, & !ag
-         staging_roundoff_m3=stage_roundoff,skip_surface_flux=.true.) !ag
+         staging_roundoff_m3=stage_roundoff,skip_surface_flux=.true., & !ag
+         mpi_links=mpi_links) !ag
     if(rc/=0)return !ag
     call HYMAP3_ModelE_full_step(candidate,ctx%met,areas,dt, & !ag
          phase_water_delta,atmosphere_energy,evaporation_enthalpy, & !ag

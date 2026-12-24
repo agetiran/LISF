@@ -260,6 +260,12 @@ module HYMAP3_routingMod
      ! === Linear reservoir components ================
      real,    allocatable :: rnfsto(:,:)    !runoff   reservoir storage [m3]
      real,    allocatable :: bsfsto(:,:)    !baseflow reservoir storage [m3]
+     !ag(23Dec2026) Separate Noah-MP Qs and Qsb enthalpy fluxes (J m-2 s-1)
+     !ag in LOCAL routing-grid element order; same area mapping as runoff.
+     real,allocatable :: modele_qs_heat(:,:),modele_qsb_heat(:,:) !ag
+     !ag(23Dec2026) Non-atmospheric two-way soil/water coupling controls.
+     real :: modele_infiltration_mps=0.,modele_bedsoil_g=0. !ag
+
      character(LIS_CONST_PATH_LEN) :: rstfile
      integer              :: numout
      integer              :: fileopen
@@ -531,6 +537,11 @@ contains
     type(ESMF_ArraySpec) :: realarrspec
     type(ESMF_Field)     :: sf_runoff_field
     type(ESMF_Field)     :: baseflow_field
+    type(ESMF_Field)     :: qs_heat_field,qsb_heat_field !ag
+    type(ESMF_Field) :: me_soilt_field,me_soilc_field,me_soilp_field !ag
+    type(ESMF_Field) :: me_ret_depth_field,me_ret_heat_field,me_bedsoil_field !ag
+    real,pointer         :: qs_heat_ptr(:),qsb_heat_ptr(:) !ag
+    real,pointer :: me_iface_ptr(:) !ag
     type(ESMF_Field)     :: evapotranspiration_field
     real, pointer        :: sfrunoff(:)
     real, pointer        :: baseflow(:)
@@ -1047,9 +1058,23 @@ contains
           write(LIS_logunit,*) '[ERR] Full ModelE/Noah-MP two-way energy coupling is unfinished.' !ag
           call LIS_endrun() !ag
        case(2) !ag
-          if(HYMAP3_routing_struc(n)%enable2waycpl/=0.or.LIS_npes/=1.or. & !ag
+          if(HYMAP3_routing_struc(n)%enable2waycpl/=0.or. & !ag
                LIS_rc%nensem(n)/=1.or.HYMAP3_routing_struc(n)%useens/=0)then !ag
-             write(LIS_logunit,*) '[ERR] ModelE pilot requires one-way, one MPI rank and one ensemble.' !ag
+             write(LIS_logunit,*) '[ERR] ModelE distributed mode requires one-way and one ensemble.' !ag
+             call LIS_endrun() !ag
+          endif !ag
+          if(.not.allocated(HYMAP3_routing_struc(n)%modele_ctx)) & !ag
+               allocate(HYMAP3_routing_struc(n)%modele_ctx(1)) !ag
+       case(3) !ag(23Dec2026) Conservative Noah-MP/ModelE two-way+MPI.
+          if(HYMAP3_routing_struc(n)%enable2waycpl/=1.or. & !ag
+               LIS_rc%nensem(n)/=1.or.HYMAP3_routing_struc(n)%useens/=0.or. & !ag
+               HYMAP3_routing_struc(n)%vecflag/=0)then !ag
+             write(LIS_logunit,*) & !ag
+                  '[ERR] ModelE 2-way requires gridded Noah-MP, 1 ensemble, HYMAP 2-way ON' !ag
+             call LIS_endrun() !ag
+          endif !ag
+          if(LIS_npes>1.and.HYMAP3_routing_struc(n)%network_mpi_flag/=1)then !ag
+             write(LIS_logunit,*) '[ERR] ModelE MPI requires HyMAP network MPI' !ag
              call LIS_endrun() !ag
           endif !ag
           if(.not.allocated(HYMAP3_routing_struc(n)%modele_ctx)) & !ag
@@ -1059,10 +1084,46 @@ contains
           call LIS_endrun() !ag
        end select !ag
     enddo !ag
+    !ag(23Dec2026) Two-way exchange rate and bed/soil conductance. Explicit
+    !ag configuration is mandatory; no artificial conductivity is assumed.
+    if(any(HYMAP3_routing_struc(:)%modele_energy_option==3))then !ag
+       call ESMF_ConfigFindLabel(LIS_config, & !ag
+            'HYMAP3 ModelE infiltration conductivity (m/s):',rc=status) !ag
+       if(status/=0)then !ag
+          write(LIS_logunit,*) '[ERR] Missing ModelE infiltration conductivity' !ag
+          call LIS_endrun() !ag
+       endif !ag
+       do n=1,LIS_rc%nnest !ag
+          if(HYMAP3_routing_struc(n)%modele_energy_option/=3)cycle !ag
+          call ESMF_ConfigGetAttribute(LIS_config, & !ag
+               HYMAP3_routing_struc(n)%modele_infiltration_mps,rc=status) !ag
+          call LIS_verify(status,'Invalid ModelE infiltration conductivity') !ag
+       enddo !ag
+       call ESMF_ConfigFindLabel(LIS_config, & !ag
+            'HYMAP3 ModelE bed-soil conductance (W/m2/K):',rc=status) !ag
+       if(status/=0)then !ag
+          write(LIS_logunit,*) '[ERR] Missing ModelE bed-soil conductance' !ag
+          call LIS_endrun() !ag
+       endif !ag
+       do n=1,LIS_rc%nnest !ag
+          if(HYMAP3_routing_struc(n)%modele_energy_option/=3)cycle !ag
+          call ESMF_ConfigGetAttribute(LIS_config, & !ag
+               HYMAP3_routing_struc(n)%modele_bedsoil_g,rc=status) !ag
+          call LIS_verify(status,'Invalid ModelE bed-soil conductance') !ag
+          if(.not.ieee_is_finite(HYMAP3_routing_struc(n)%modele_infiltration_mps).or. & !ag
+               .not.ieee_is_finite(HYMAP3_routing_struc(n)%modele_bedsoil_g).or. & !ag
+               HYMAP3_routing_struc(n)%modele_infiltration_mps<0..or. & !ag
+               HYMAP3_routing_struc(n)%modele_bedsoil_g<0.)then !ag
+             write(LIS_logunit,*) '[ERR] Invalid ModelE exchange parameters' !ag
+             call LIS_endrun() !ag
+          endif !ag
+       enddo !ag
+    endif !ag
+
     !ag Separate HyMAP hydraulic restart from ModelE thermal initialization.
     !ag 0 = cold-start ModelE from HYMAP3 current water volumes, even on HyMAP restart.
     !ag 1 (default) = read ModelE fields if HyMAP itself is restarting.
-    if(any(HYMAP3_routing_struc(:)%modele_energy_option==2))then !ag
+    if(any(HYMAP3_routing_struc(:)%modele_energy_option>=2))then !ag
        call ESMF_ConfigFindLabel(LIS_config, & !ag
             "HYMAP3 ModelE initialization option:",rc=status) !ag
        if(status==0)then !ag
@@ -1080,7 +1141,7 @@ contains
     endif !ag
 
     !ag Require user-supplied temperature, not an invented forcing proxy.
-    if(any(HYMAP3_routing_struc(:)%modele_energy_option==2))then !ag
+    if(any(HYMAP3_routing_struc(:)%modele_energy_option>=2))then !ag
        call ESMF_ConfigFindLabel(LIS_config, & !ag
             "HYMAP3 ModelE initial water temperature (C):",rc=status) !ag
        if(status/=0)then !ag
@@ -3403,6 +3464,47 @@ contains
        call ESMF_stateAdd(LIS_runoff_state(n),(/baseflow_field/), &
             rc=status)
        call LIS_verify(status, 'ESMF_StateAdd failed for base flow')
+       if(HYMAP3_routing_struc(n)%modele_energy_option>=2)then !ag
+          !ag Same ESMF tile dimensions and patch mapping as Qs and Qsb.
+          qs_heat_field=ESMF_FieldCreate(arrayspec=realarrspec, & !ag
+               grid=LIS_vecTile(n),name='Surface Runoff Enthalpy',rc=status) !ag
+          call LIS_verify(status,'ModelE Qs enthalpy field create') !ag
+          qsb_heat_field=ESMF_FieldCreate(arrayspec=realarrspec, & !ag
+               grid=LIS_vecTile(n),name='Subsurface Runoff Enthalpy',rc=status) !ag
+          call LIS_verify(status,'ModelE Qsb enthalpy field create') !ag
+          call ESMF_FieldGet(qs_heat_field,localDE=0,farrayPtr=qs_heat_ptr,rc=status) !ag
+          call LIS_verify(status,'ModelE Qs enthalpy field get') !ag
+          call ESMF_FieldGet(qsb_heat_field,localDE=0,farrayPtr=qsb_heat_ptr,rc=status) !ag
+          call LIS_verify(status,'ModelE Qsb enthalpy field get') !ag
+          qs_heat_ptr=0.;qsb_heat_ptr=0. !ag
+          call ESMF_StateAdd(LIS_runoff_state(n),(/qs_heat_field/),rc=status) !ag
+          call LIS_verify(status,'ModelE Qs enthalpy state add') !ag
+          call ESMF_StateAdd(LIS_runoff_state(n),(/qsb_heat_field/),rc=status) !ag
+          call LIS_verify(status,'ModelE Qsb enthalpy state add') !ag
+          call ESMF_AttributeSet(LIS_runoff_state(n),'ModelE Q heat enabled',1,rc=status) !ag
+          call LIS_verify(status,'ModelE Qs/Qsb heat activation') !ag
+          if(HYMAP3_routing_struc(n)%modele_energy_option==3)then !ag
+             !ag Noah patch->tile state used by the physical exchange.
+             me_soilt_field=ESMF_FieldCreate(arrayspec=realarrspec, & !ag
+                  grid=LIS_vecTile(n),name='ModelE Soil Temperature',rc=status) !ag
+             call LIS_verify(status,'ModelE soil temperature creation') !ag
+             me_soilc_field=ESMF_FieldCreate(arrayspec=realarrspec, & !ag
+                  grid=LIS_vecTile(n),name='ModelE Soil Heat Capacity',rc=status) !ag
+             call LIS_verify(status,'ModelE soil capacity creation') !ag
+             me_soilp_field=ESMF_FieldCreate(arrayspec=realarrspec, & !ag
+                  grid=LIS_vecTile(n),name='ModelE Soil Available Pores',rc=status) !ag
+             call LIS_verify(status,'ModelE soil pore capacity creation') !ag
+             call ESMF_StateAdd(LIS_runoff_state(n),(/me_soilt_field/),rc=status) !ag
+             call LIS_verify(status,'ModelE soil temperature register') !ag
+             call ESMF_StateAdd(LIS_runoff_state(n),(/me_soilc_field/),rc=status) !ag
+             call LIS_verify(status,'ModelE soil capacity register') !ag
+             call ESMF_StateAdd(LIS_runoff_state(n),(/me_soilp_field/),rc=status) !ag
+             call LIS_verify(status,'ModelE soil pores register') !ag
+             call ESMF_AttributeSet(LIS_runoff_state(n), & !ag
+                  'ModelE conservative two-way',1,rc=status) !ag
+             call LIS_verify(status,'ModelE two-way activation') !ag
+          endif !ag
+       endif !ag
 
        !create LSM interface objects to store evapotranspiration and
        !potential evaporation only if source is readin
@@ -3488,6 +3590,36 @@ contains
                rc=status)
           call LIS_verify(status, &
                'ESMF_StateAdd failed for Flooded Fraction')
+          if(HYMAP3_routing_struc(n)%modele_energy_option==3)then !ag
+             !ag Return fields are depths/energy per HYMAP_grid_area.
+             me_ret_depth_field=ESMF_FieldCreate(arrayspec=realarrspec, & !ag
+                  grid=LIS_vecTile(n),name='ModelE Return Depth',rc=status) !ag
+             call LIS_verify(status,'ModelE return depth create') !ag
+             me_ret_heat_field=ESMF_FieldCreate(arrayspec=realarrspec, & !ag
+                  grid=LIS_vecTile(n),name='ModelE Return Heat',rc=status) !ag
+             call LIS_verify(status,'ModelE return heat create') !ag
+             me_bedsoil_field=ESMF_FieldCreate(arrayspec=realarrspec, & !ag
+                  grid=LIS_vecTile(n),name='ModelE Bed Soil Heat',rc=status) !ag
+             call LIS_verify(status,'ModelE bed soil heat create') !ag
+             call ESMF_FieldGet(me_ret_depth_field,localDE=0, & !ag
+                  farrayPtr=me_iface_ptr,rc=status) !ag
+             call LIS_verify(status,'ModelE return depth pointer') !ag
+             me_iface_ptr=0. !ag
+             call ESMF_FieldGet(me_ret_heat_field,localDE=0, & !ag
+                  farrayPtr=me_iface_ptr,rc=status) !ag
+             call LIS_verify(status,'ModelE return heat pointer') !ag
+             me_iface_ptr=0. !ag
+             call ESMF_FieldGet(me_bedsoil_field,localDE=0, & !ag
+                  farrayPtr=me_iface_ptr,rc=status) !ag
+             call LIS_verify(status,'ModelE bed soil heat pointer') !ag
+             me_iface_ptr=0. !ag
+             call ESMF_StateAdd(LIS_runoff_state(n),(/me_ret_depth_field/),rc=status) !ag
+             call LIS_verify(status,'ModelE return depth add') !ag
+             call ESMF_StateAdd(LIS_runoff_state(n),(/me_ret_heat_field/),rc=status) !ag
+             call LIS_verify(status,'ModelE return heat add') !ag
+             call ESMF_StateAdd(LIS_runoff_state(n),(/me_bedsoil_field/),rc=status) !ag
+             call LIS_verify(status,'ModelE bed soil heat add') !ag
+          endif !ag
        endif
 
     enddo
