@@ -15,7 +15,7 @@ module HYMAP3_ModelE_historyMod !ag
   private !ag
   public :: HYMAP3_ModelE_diagnose_history !ag
   character(len=20),parameter:: units(16)=[character(len=20):: & !ag
-       'degC','degC','degC','degC','degC','degC','degC','degC', & !ag
+       'K','K','K','K','K','K','K','K', & !ag(23Dec2026) LIS-standard Kelvin output
        'm3','m3','m3','m3', & !ag
        'kg m-2 s-1','kg m-2 s-1','W m-2','W m-2'] !ag
   character(len=3),parameter:: directions(16)=[character(len=3):: & !ag
@@ -70,6 +70,7 @@ contains !ag
        c=1+mod(k+1,2);kind=(k+1)/2 !ag
        do i=1,nreach !ag
           v=diagnostic(st,c,i,kind) !ag
+          if(kind<=4.and.v/=real(LIS_rc%udef,dp))v=v+273.15_dp !ag(23Dec2026) Convert only valid temperature.
           vlocal(i)=to_lis_real(v) !ag
           avg=real(LIS_rc%udef,dp) !ag
           if(allocated(HYMAP3_routing_struc(n)%modele_ctx(1)%history_sum))then !ag
@@ -77,6 +78,7 @@ contains !ag
                   avg=HYMAP3_routing_struc(n)%modele_ctx(1)%history_sum(k,i)/ & !ag
                        HYMAP3_routing_struc(n)%modele_ctx(1)%history_duration(k,i) !ag
           endif !ag
+          if(kind<=4.and.avg/=real(LIS_rc%udef,dp))avg=avg+273.15_dp !ag(23Dec2026) Weighted mean in K.
           alocal(i)=to_lis_real(avg) !ag
        enddo !ag
        vtiles=LIS_rc%udef;atiles=LIS_rc%udef !ag Unmapped tiles are missing.

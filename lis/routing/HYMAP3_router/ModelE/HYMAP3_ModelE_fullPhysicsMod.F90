@@ -491,6 +491,7 @@ contains !ag
     character(*),intent(out)::why !ag
     integer::n,i,c,j,rc,it !ag
     logical::used_adaptive,explicit_ok !ag
+    real(dp)::new_bed_capacity,added_bed_capacity !ag(23Dec2026) Exposed sediment inventory grows with inundation.
     real(dp)::v0,iv,sv,h0,hsnow,v_snow_add,tair,sa,lo,hi,rlo,rhi,rmid, & !ag
          hm,evap,flux_j,e,latent,ts,t,water_v,ice_v,snow_v,water_h,ice_h,snow_h, & !ag
          bcap,btemp,bed_conduct,bed_j,deep_j,den,caplower, & !ag
@@ -518,6 +519,24 @@ contains !ag
           if(sa>0._dp)st%last_wet_area(c,i)=sa !ag
           if(sa<=0._dp.and.iv+sv>0._dp)sa=st%last_wet_area(c,i) !ag
           if(sa<=0._dp)cycle !ag No exposed water or persisted ice cover.
+          !ag(23Dec2026) Floodplain inundation can expose far more sediment than
+          !ag was active when the bed reservoir was initialized.  Prior code
+          !ag scaled atmospheric/conductive fluxes with CURRENT wetted area
+          !ag while keeping the FIRST wet area's bed heat capacity fixed.
+          !ag That causes spurious multi-thousand-degree floodplain bed cooling.
+          !ag Enlarge the thermal inventory when additional substrate is exposed.
+          !ag Retain the maximum exposed bed capacity when water recedes so
+          !ag sediment heat memory remains persistent and energy is not lost.
+          if(st%bed_capacity(c,i)>0._dp)then !ag
+             new_bed_capacity=sa*DZBED*CVBED !ag
+             if(new_bed_capacity>st%bed_capacity(c,i))then !ag
+                added_bed_capacity=new_bed_capacity-st%bed_capacity(c,i) !ag
+                st%bed_heat(c,i)=st%bed_heat(c,i)+ & !ag
+                     added_bed_capacity*DEEP_T_C !ag
+                st%bed_capacity(c,i)=new_bed_capacity !ag
+                bed_initial_j=bed_initial_j+added_bed_capacity*DEEP_T_C !ag
+             endif !ag
+          endif !ag
           v0=st%volume(1,c,i) !ag Upper liquid mass receives atmospheric flux.
           if(v0+iv+sv<=0._dp)then !ag Dry channel: previously initialized bed persists.
              if(st%bed_capacity(c,i)>0._dp)then !ag
